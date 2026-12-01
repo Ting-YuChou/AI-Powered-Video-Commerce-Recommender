@@ -15,7 +15,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from video_commerce.common.models import ContentFeatures
+from video_commerce.common.models import (
+    ContentFeatures,
+    require_full_content_features,
+)
 from video_commerce.ml.ranking_training import RankingTrainingExample
 from video_commerce.ml.temporal_multimodal import TemporalSequenceEncoder
 
@@ -172,6 +175,8 @@ def build_visual_retrieval_training_examples(
             continue
         content = example.multimodal_content
         candidate = dict(example.candidate_embeddings or {})
+        if content is not None:
+            require_full_content_features(content, "visual retrieval training")
         if content is None or not content.frame_embeddings:
             continue
         image = candidate.get("image")
@@ -736,6 +741,7 @@ def upgrade_content_features_to_visual_retrieval_v3(
     device: str | torch.device = "cpu",
 ) -> ContentFeatures:
     """Backfill v3 directly from stored frame tensors and real timestamps."""
+    require_full_content_features(features, "the visual retrieval v3 upgrade")
     if not features.frame_embeddings:
         raise ValueError("visual retrieval backfill requires stored frame embeddings")
     if len(features.frame_embeddings) != len(features.frame_timestamps_seconds):

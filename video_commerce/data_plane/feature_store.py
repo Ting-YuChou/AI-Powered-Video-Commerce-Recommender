@@ -16,6 +16,7 @@ from typing import Dict, List, Any, Optional, Union, Iterable, Tuple, Set
 import numpy as np
 from datetime import datetime, timedelta, timezone
 import hashlib
+from collections import OrderedDict
 
 # Local imports
 from video_commerce.common.models import (
@@ -52,6 +53,10 @@ POSITIVE_SEQUENCE_ACTIONS = {
 }
 
 REALTIME_WINDOW_NAMES = ("5m", "1h", "24h")
+# Content features a process keeps in memory unless it is configured for the
+# content feature snapshot: content workers and backfills only need the ones
+# they stored recently. The bound counts entries, not bytes.
+CONTENT_FEATURES_MEMORY_CACHE_ITEMS = 256
 
 ATOMIC_USER_CONTEXT_READ_LUA = """
 return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}
@@ -117,8 +122,17 @@ class FeatureStore:
             "health": "health:",
         }
         self._product_metadata_memory_cache: Dict[str, Dict[str, Any]] = {}
-        self._content_features_memory_cache: Dict[str, ContentFeatures] = {}
+        # Least recently used first; at most _content_features_memory_items
+        # entries (0: no bound).
+        self._content_features_memory_cache: "OrderedDict[str, ContentFeatures]" = (
+            OrderedDict()
+        )
+        self._content_features_memory_items: int = CONTENT_FEATURES_MEMORY_CACHE_ITEMS
+        # Only kept once a snapshot has loaded: before that nothing reads it.
         self._known_content_feature_ids: Set[str] = set()
+        # Ids marked while a snapshot refresh runs, in marking order; the
+        # refresh adds them to what it loaded before swapping it in.
+        self._content_feature_refresh_marks: List[Dict[str, None]] = []
         self._content_feature_snapshot_loaded_at: float = 0.0
         self._content_feature_snapshot_enabled_flag: bool = True
         self._content_feature_snapshot_max_items: int = 100000
@@ -314,6 +328,30 @@ class FeatureStore:
     ) -> None:
         self._content_feature_snapshot_enabled_flag = bool(enabled)
         self._content_feature_snapshot_max_items = max(0, int(max_items))
+        self._content_features_memory_items = self._content_features_memory_bound()
+        self._trim_content_features_memory_cache()
+
+    def _content_features_memory_bound(self) -> int:
+        """Entries the in-memory content cache keeps; 0 is no bound.
+
+        The snapshot fills the cache, so the cache holds as many entries as
+        the snapshot: a smaller bound would drop part of every refresh. Only
+        an enabled snapshot without a limit (max_items 0) leaves the cache
+        unbounded; with the snapshot disabled, max_items 0 keeps the default.
+        """
+        limit = self._content_feature_snapshot_max_items
+        if limit:
+            return max(limit, CONTENT_FEATURES_MEMORY_CACHE_ITEMS)
+        if self._content_feature_snapshot_enabled():
+            return 0
+        return CONTENT_FEATURES_MEMORY_CACHE_ITEMS
+
+    def _trim_content_features_memory_cache(self) -> None:
+        # A dropped entry is read from Redis again: its id stays known.
+        cache = self._content_features_memory_cache
+        capacity = self._content_features_memory_items
+        while capacity and len(cache) > capacity:
+            cache.popitem(last=False)
 
     def content_feature_snapshot_ready(self) -> bool:
         return self._content_feature_snapshot_loaded_at > 0.0
@@ -326,11 +364,16 @@ class FeatureStore:
     ) -> None:
         if not content_id:
             return
-        self._known_content_feature_ids.add(content_id)
+        if self.content_feature_snapshot_ready():
+            self._known_content_feature_ids.add(content_id)
+        for marks in self._content_feature_refresh_marks:
+            marks.pop(content_id, None)
+            marks[content_id] = None
         if features is not None:
-            self._content_features_memory_cache[
-                content_id
-            ] = self._clone_content_features(features)
+            cache = self._content_features_memory_cache
+            cache[content_id] = self._clone_content_features(features)
+            cache.move_to_end(content_id)
+            self._trim_content_features_memory_cache()
 
     async def refresh_content_feature_snapshot(self) -> int:
         """Refresh local content-feature IDs and values for request-time miss avoidance."""
@@ -341,7 +384,7 @@ class FeatureStore:
         prefix = self.prefixes["content_features"]
         max_items = self._content_feature_snapshot_max_items
         known_ids: Set[str] = set()
-        memory_cache: Dict[str, ContentFeatures] = {}
+        memory_cache: "OrderedDict[str, ContentFeatures]" = OrderedDict()
         key_batch: List[str] = []
         id_batch: List[str] = []
 
@@ -362,24 +405,48 @@ class FeatureStore:
             key_batch = []
             id_batch = []
 
-        async for raw_key in client.scan_iter(match=f"{prefix}*", count=1000):
-            key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
-            if not key.startswith(prefix):
-                continue
-            content_id = key[len(prefix) :]
-            if not content_id:
-                continue
-            key_batch.append(key)
-            id_batch.append(content_id)
-            if len(key_batch) >= 250:
-                await flush_batch()
-            if max_items and len(known_ids) + len(id_batch) >= max_items:
-                break
-        await flush_batch()
+        marks: Dict[str, None] = {}
+        self._content_feature_refresh_marks.append(marks)
+        try:
+            async for raw_key in client.scan_iter(match=f"{prefix}*", count=1000):
+                key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
+                if not key.startswith(prefix):
+                    continue
+                content_id = key[len(prefix) :]
+                if not content_id:
+                    continue
+                key_batch.append(key)
+                id_batch.append(content_id)
+                if len(key_batch) >= 250:
+                    await flush_batch()
+                if max_items and len(known_ids) + len(id_batch) >= max_items:
+                    break
+            await flush_batch()
+        finally:
+            # By identity: list.remove would match another refresh's equal dict.
+            self._content_feature_refresh_marks = [
+                other
+                for other in self._content_feature_refresh_marks
+                if other is not marks
+            ]
+
+        # Content stored or read while the refresh ran may be missing from
+        # what it loaded (SCAN had passed its key) or loaded as it was before
+        # the store: keep this process's newer copy.
+        for content_id in marks:
+            known_ids.add(content_id)
+            features = self._content_features_memory_cache.get(content_id)
+            if features is not None:
+                memory_cache[content_id] = features
+                memory_cache.move_to_end(content_id)
 
         self._known_content_feature_ids = known_ids
         self._content_features_memory_cache = memory_cache
         self._content_feature_snapshot_loaded_at = time.time()
+        # Also when refreshed without being configured first: a smaller bound
+        # would throw most of the snapshot away on the next store.
+        self._content_features_memory_items = self._content_features_memory_bound()
+        self._trim_content_features_memory_cache()
         logger.info(
             "content_feature_snapshot_refreshed",
             extra={"content_feature_count": len(self._known_content_feature_ids)},
@@ -727,6 +794,7 @@ class FeatureStore:
         try:
             cached = self._content_features_memory_cache.get(content_id)
             if cached is not None:
+                self._content_features_memory_cache.move_to_end(content_id)
                 return self._clone_content_features(cached)
             if (
                 self._content_feature_snapshot_enabled()

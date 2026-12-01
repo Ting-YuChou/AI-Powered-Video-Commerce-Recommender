@@ -56,6 +56,83 @@ Redis-only reads. Watch
 `video_commerce_content_feature_rehydrations_total{outcome}` (`rehydrated`,
 `not_found`, `negative_cached`, `invalid`, `error`, `shed`).
 
+### Content feature artifacts
+
+Each processed video's features are published once to
+`<prefix>/content-features/<content_id>/<sha256>.json` and never rewritten. PIT
+examples pin an artifact by URI, SHA-256, schema version, and creation time,
+so an artifact stays readable for as long as a dataset references it.
+
+- `content_feature_artifact_v2` and `_v3`: canonical JSON of the features
+  (v3 for `temporal_multimodal_v3` content).
+- `content_feature_artifact_v4`: an uncompressed `.npz` archive with exactly
+  these members:
+  - `frame_embeddings` (float32, frames x 512);
+  - `frame_timestamps` (float64);
+  - `ocr_embeddings` and `asr_embeddings` (float32 rows);
+  - `ocr_embedding_track_index` and `asr_embedding_segment_index` (int64): the
+    OCR track or ASR segment each row belongs to. Tracks without an embedding
+    have no row.
+  - `features_json` (uint8): every other field as canonical JSON.
+
+  Decoding restores exactly the encoded features. The encoder refuses values
+  that float32 would change. Model outputs are float32, so the archive is much
+  smaller: 129 KB against 592 KB of JSON for a video with 16 frames, 20 OCR
+  tracks, and 30 ASR segments.
+
+Model-trainer (PIT staging and training) and the training, evaluation, and
+backfill scripts load artifacts, and they accept all three encodings. Nothing
+writes v4 yet. Before enabling a v4 writer, deploy this version to every
+service that reads content features: recommendation, content workers,
+model-trainer, and the scripts image. An older loader rejects a v4 reference
+as an incompatible schema.
+
+`ContentFeatures.heavy_fields_externalized` marks a serving view: features
+without frame embeddings, frame timestamps, or OCR/ASR text embeddings, which
+remain in the artifact. Nothing creates a serving view yet. The following
+refuse one instead of reading its empty lists as "no frames or text":
+- publishing it as an artifact, or persisting it to Postgres and Redis, with
+  or without object storage;
+- the visual retrieval v3 upgrade and training;
+- trimodal ranking training.
+
+With `RANKING_TRIMODAL_ENABLED=true`, a request whose content features are a
+serving view is ranked without the multimodal context instead of failing, and
+counted in `video_commerce_ranking_trimodal_context_skipped_total{reason="serving_view"}`.
+Release quality evaluation accepts a serving view: modality presence reads the
+visual embedding, OCR tracks, extracted text, and transcript, which a view
+keeps.
+
+Pydantic drops unknown fields, so a service that predates the flag would take
+a serving view from Redis or Postgres for full features. This is the second
+reason every reader is deployed first.
+
+Memory bounds for decoded features:
+- PIT training counts `FEATURE_LAKE_PIT_CONTENT_CACHE_BYTES` (512 MiB) against
+  the decoded size: about 32 bytes per embedding value, roughly 0.9 MB for a
+  video with 16 frames, 20 OCR tracks, and 30 ASR segments. It used to count
+  the artifact's byte length, so the same budget now holds fewer JSON
+  artifacts (decoded features are about 1.5 times their JSON). Raise the
+  budget to keep the old cache hit rate.
+- Each process caches content features in memory, least recently used
+  dropped first, and reads a dropped entry from Redis again. The bound counts
+  entries, not bytes. Until serving views exist an entry holds the full
+  features, about 0.9 MB for the video above by the same estimate.
+  - Content workers and backfills keep 256 entries. Before this, every
+    feature a worker stored stayed in memory.
+  - The recommendation service keeps
+    `RECOMMENDATION_CONTENT_FEATURES_SNAPSHOT_MAX_ITEMS` entries, at least
+    256: its snapshot fills the cache, and a smaller bound would drop part of
+    every refresh. The default of 100000 allows roughly 90 GB of full
+    features; lower it to bound memory until serving views exist. 0 leaves
+    the cache unbounded only while the snapshot is enabled (it then loads all
+    of Redis); with the snapshot disabled, 0 means 256 entries.
+- The content ids known to have features, which let the recommendation
+  service skip Redis for unknown content, are kept only once a snapshot has
+  loaded. Each refresh replaces them, keeping content stored or read while
+  the refresh ran. Content workers no longer collect an id for every video
+  they process.
+
 ### Content pipeline failure handling (migration 013)
 
 Apply `migrations/postgres/013_content_upload_idempotency.sql` before deploying

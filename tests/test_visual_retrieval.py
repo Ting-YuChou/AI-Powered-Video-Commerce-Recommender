@@ -439,3 +439,140 @@ def test_product_index_hard_negatives_exclude_all_same_content_positives():
         neighbors_per_content=2,
     )
     assert ("video", "imp") not in future_filtered
+
+
+def test_visual_retrieval_refuses_a_serving_view():
+    from video_commerce.common.models import ContentFeaturesServingViewError
+    from video_commerce.ml.visual_retrieval import (
+        upgrade_content_features_to_visual_retrieval_v3,
+    )
+
+    view = ContentFeatures(
+        content_id="video-1",
+        visual_embedding=[1.0] * 512,
+        heavy_fields_externalized=True,
+    )
+    bundle = SimpleNamespace(
+        as_of_ts=100.0, candidate=SimpleNamespace(product_id="product-1")
+    )
+    example = _ranking_example(
+        bundle, action="click", content=view, image=[1.0] * 512, available_at=99.0
+    )
+
+    # Without the guard the example is skipped as if the video had no frames.
+    with pytest.raises(ContentFeaturesServingViewError):
+        build_visual_retrieval_training_examples([example])
+    with pytest.raises(ContentFeaturesServingViewError):
+        upgrade_content_features_to_visual_retrieval_v3(
+            view,
+            model=None,
+            model_version="retrieval-1",
+            product_index_version="products-1",
+            clip_model_id="clip",
+            clip_revision="pinned",
+        )
+
+
+def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, capsys):
+    import asyncio
+    import json
+
+    from scripts import backfill_visual_retrieval as backfill
+
+    features = ContentFeatures(
+        content_id="content-1",
+        visual_embedding=[1.0],
+        frame_embeddings=[[1.0]],
+        multimodal_schema_version="temporal_multimodal_v2",
+        artifact_uri="s3://bucket/content-features/content-1/abc.json",
+        artifact_sha256="abc",
+        artifact_schema_version="content_feature_artifact_v2",
+        artifact_created_at=1.0,
+    )
+    selections = []
+
+    class Store:
+        def __init__(self, _config):
+            pass
+
+        async def initialize(self):
+            return None
+
+        async def close(self):
+            return None
+
+        async def list_content_jobs_with_feature_artifact_schema(
+            self, schema_versions, *, limit
+        ):
+            selections.append((tuple(schema_versions), limit))
+            return [
+                {"content_id": "content-1", "schema_version": "temporal_multimodal_v2"}
+            ]
+
+        async def get_content_feature_artifact(self, content_id):
+            return features.dict()
+
+    class Service:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def initialize(self):
+            return None
+
+        async def close(self):
+            return None
+
+    async def load_artifact(_storage, reference):
+        assert reference["sha256"] == "abc"
+        return features
+
+    model_config = SimpleNamespace(
+        retrieval_visual_checkpoint_path="checkpoint.pt",
+        retrieval_visual_checkpoint_sha256="",
+        clip_model="clip",
+        clip_revision="rev",
+    )
+    monkeypatch.setattr(
+        backfill,
+        "Config",
+        lambda: SimpleNamespace(
+            model_config=model_config,
+            object_storage_config=None,
+            database_config=None,
+            redis_config=None,
+            cache_config=None,
+        ),
+    )
+    monkeypatch.setattr(
+        backfill,
+        "load_visual_retrieval_checkpoint",
+        lambda *_args, **_kwargs: (
+            object(),
+            {
+                "model_version": "visual-1",
+                "lineage": {
+                    "clip_model_id": "clip",
+                    "clip_revision": "rev",
+                    "product_index_version": "index-1",
+                },
+            },
+        ),
+    )
+    monkeypatch.setattr(backfill, "ObjectStorage", Service)
+    monkeypatch.setattr(backfill, "SystemStore", Store)
+    monkeypatch.setattr(backfill, "FeatureStore", Service)
+    monkeypatch.setattr(backfill, "load_content_feature_artifact", load_artifact)
+    monkeypatch.setattr(
+        backfill,
+        "upgrade_content_features_to_visual_retrieval_v3",
+        lambda current, **_kwargs: current,
+    )
+
+    assert asyncio.run(backfill.run(limit=10, apply=False)) == 0
+
+    # v2 rows with an artifact only: content still waiting for the temporal
+    # backfill would fill the limit with rows this script skips.
+    assert selections == [(("temporal_multimodal_v2",), 10)]
+    report = json.loads(capsys.readouterr().out)
+    assert report["content_ids"] == ["content-1"]
+    assert report["skipped"] == {}

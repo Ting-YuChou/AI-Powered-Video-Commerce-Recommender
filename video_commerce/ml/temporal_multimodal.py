@@ -11,6 +11,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from video_commerce.common.models import require_full_content_features
+
 # PyTorch 2.1's oneDNN kernels are unstable in the linux/arm64 backend image
 # (even a small Linear can fail to create a matmul primitive). Ranking inference
 # already uses the eager kernels for this reason; keep this standalone module
@@ -80,6 +82,7 @@ def _pack_temporal_records(
 
 def pack_content_features(features: Any) -> dict[str, Any]:
     """Build the bounded ranking-v4 wire representation without transcript text."""
+    require_full_content_features(features, "the ranking multimodal context")
     context: dict[str, Any] = {"schema_version": "temporal_multimodal_v2"}
     visual = _pack_temporal_records(
         [

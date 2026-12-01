@@ -9,7 +9,10 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-from video_commerce.common.models import ContentFeatures
+from video_commerce.common.models import (
+    ContentFeatures,
+    require_full_content_features,
+)
 from video_commerce.ml.ranking_features import FeatureBundle
 
 
@@ -347,6 +350,7 @@ class TrainingTensorBuilder:
         for row, example in enumerate(examples):
             content = example.multimodal_content
             if content is not None:
+                require_full_content_features(content, "trimodal ranking training")
                 frame_records = [
                     (embedding, timestamp, timestamp)
                     for embedding, timestamp in zip(

@@ -1593,3 +1593,98 @@ def test_a_queued_job_whose_run_completed_is_not_waiting():
             await store.close()
 
     asyncio.run(exercise())
+
+
+def test_feature_backfills_select_only_missing_or_outdated_features():
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        suffix = uuid.uuid4().hex
+        ids = {
+            name: f"content-backfill-{name}-{suffix}"
+            for name in ("none", "v1", "v2", "v3")
+        }
+        await store.initialize()
+        try:
+            for name, content_id in ids.items():
+                await store.update_content_job_status(
+                    content_id,
+                    "completed",
+                    storage_path=f"s3://uploads/raw/{content_id}.mp4",
+                )
+                if name != "none":
+                    await store.upsert_content_feature_artifact(
+                        content_id,
+                        {"content_id": content_id},
+                        schema_version=f"temporal_multimodal_{name}",
+                    )
+
+            async def selected(**kwargs):
+                jobs = await store.list_content_jobs_missing_feature_artifact(
+                    limit=1000, **kwargs
+                )
+                return {job["content_id"] for job in jobs} & set(ids.values())
+
+            # The temporal backfill: v3 rows already have the temporal fields.
+            assert await selected() == {ids["none"], ids["v1"]}
+            below_v3 = {ids["none"], ids["v1"], ids["v2"]}
+            assert (
+                await selected(current_schema_versions=("temporal_multimodal_v3",))
+                == below_v3
+            )
+            assert (
+                await selected(current_schema_versions="temporal_multimodal_v3")
+                == below_v3
+            )
+        finally:
+            await _cleanup_content(store, list(ids.values()))
+            await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_visual_backfill_selects_only_features_it_can_upgrade():
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        suffix = uuid.uuid4().hex
+        # name: (job status, schema version or None, artifact sha256)
+        rows = {
+            "no-features": ("completed", None, None),
+            "v1": ("completed", "temporal_multimodal_v1", "sha-v1"),
+            "v2": ("completed", "temporal_multimodal_v2", "sha-v2"),
+            "v2-no-artifact": ("completed", "temporal_multimodal_v2", None),
+            "v2-empty-artifact": ("completed", "temporal_multimodal_v2", ""),
+            "v2-reprocessing": ("processing", "temporal_multimodal_v2", "sha-r"),
+            "v3": ("completed", "temporal_multimodal_v3", "sha-v3"),
+        }
+        ids = {name: f"visual-{name}-{suffix}" for name in rows}  # <= 64 chars
+        await store.initialize()
+        try:
+            # Oldest first: the rows it cannot upgrade come before the v2 row.
+            for name, (status, schema_version, sha256) in rows.items():
+                content_id = ids[name]
+                await store.update_content_job_status(
+                    content_id, status, storage_path=f"s3://uploads/raw/{content_id}.mp4"
+                )
+                if schema_version is not None:
+                    features = {"content_id": content_id}
+                    if sha256 is not None:
+                        features["artifact_sha256"] = sha256
+                    await store.upsert_content_feature_artifact(
+                        content_id, features, schema_version=schema_version
+                    )
+
+            selected = await store.list_content_jobs_with_feature_artifact_schema(
+                ("temporal_multimodal_v2",), limit=1000
+            )
+            assert [
+                job for job in selected if job["content_id"] in set(ids.values())
+            ] == [{"content_id": ids["v2"], "schema_version": "temporal_multimodal_v2"}]
+            with pytest.raises(ValueError):
+                await store.list_content_jobs_with_feature_artifact_schema(())
+        finally:
+            await _cleanup_content(store, list(ids.values()))
+            await store.close()
+
+    asyncio.run(exercise())

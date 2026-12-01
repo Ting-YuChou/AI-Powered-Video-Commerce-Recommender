@@ -18,10 +18,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from video_commerce.common.feature_history_contracts import payload_sha256
-from video_commerce.common.models import CandidateProduct, ContentFeatures, UserFeatures
-from video_commerce.ml.content_artifacts import load_content_feature_artifact
+from video_commerce.common.models import CandidateProduct, UserFeatures
 from video_commerce.ml.content_artifacts import (
     SUPPORTED_CONTENT_ARTIFACT_SCHEMA_VERSIONS,
+    attach_content_artifact_lineage,
+    content_artifact_suffix,
+    decode_content_feature_artifact,
+    estimated_decoded_size,
+    load_content_feature_artifact,
 )
 from video_commerce.ml.candidate_embedding_sidecar import (
     CANDIDATE_SIDECAR_SCHEMA_VERSION,
@@ -332,23 +336,33 @@ class RankingTrainingSource:
                 self.observability.record_pit_stream_cache("hit")
             self._content_cache[digest] = cached
             return cached[1]
-        path = self.path / "content" / f"{digest}.json"
+        schema = str(reference.get("schema_version") or "")
+        path = self.path / "content" / f"{digest}{content_artifact_suffix(schema)}"
         if self.observability is not None:
             self.observability.record_pit_stream_cache("miss")
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != digest:
             raise PitTrainingDatasetError("staged content artifact checksum mismatch")
-        payload = json.loads(raw)
-        features = ContentFeatures(**payload["features"])
-        features.artifact_uri = str(reference.get("uri") or "")
-        features.artifact_sha256 = digest
-        features.artifact_schema_version = str(reference.get("schema_version") or "")
-        features.artifact_created_at = float(
-            reference.get("created_at")
-            if reference.get("created_at") is not None
-            else payload.get("created_at")
-        )
-        size = len(raw)
+        try:
+            features, created_at = decode_content_feature_artifact(raw, schema)
+            attach_content_artifact_lineage(
+                features,
+                uri=str(reference.get("uri") or ""),
+                sha256=digest,
+                schema_version=schema,
+                created_at=(
+                    reference.get("created_at")
+                    if reference.get("created_at") is not None
+                    else created_at
+                ),
+            )
+        except ValueError as exc:
+            raise PitTrainingDatasetError(
+                f"staged content artifact is invalid: {exc}"
+            ) from exc
+        # The budget counts decoded memory: a compact v4 archive decodes to as
+        # many Python floats as the JSON encoding of the same features.
+        size = estimated_decoded_size(features)
         if size <= self.content_cache_bytes:
             while (
                 self._content_cache
@@ -735,20 +749,18 @@ class PitTrainingDatasetReader:
             raise PitTrainingDatasetError(
                 "content artifact reference is incomplete or incompatible"
             )
+        suffix = content_artifact_suffix(schema)
         path, cleanup = await self.object_storage.materialize_for_processing(
-            uri, suggested_suffix=".json"
+            uri, suggested_suffix=suffix
         )
         try:
             raw = Path(path).read_bytes()
             if hashlib.sha256(raw).hexdigest() != digest:
                 raise PitTrainingDatasetError("content artifact checksum mismatch")
-            payload = json.loads(raw)
-            if payload.get("schema_version") != schema:
-                raise PitTrainingDatasetError("content artifact schema mismatch")
-            features = ContentFeatures(**payload["features"])
+            features, _created_at = decode_content_feature_artifact(raw, schema)
             if features.content_id != content_id:
                 raise PitTrainingDatasetError("content artifact content_id mismatch")
-            target = staging_path / "content" / f"{digest}.json"
+            target = staging_path / "content" / f"{digest}{suffix}"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:

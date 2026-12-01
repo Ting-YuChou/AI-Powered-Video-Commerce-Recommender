@@ -1452,3 +1452,62 @@ def test_cluster_bootstrap_scales_to_a_million_rows():
     assert all(np.isfinite(value) for value in bootstrap.values())
     assert timings["total_seconds"] < max_seconds
     assert traced_peak / (1024 * 1024) < max_traced_mb
+
+
+def test_release_evaluation_reads_modality_presence_from_a_serving_view():
+    # A serving view keeps the fields modality presence reads (the visual
+    # embedding, OCR tracks and the transcript); only embeddings are left out.
+    from video_commerce.common.models import AudioFeatures, ContentFeatures
+    from video_commerce.ml.model_release_quality import evaluation_rows_from_examples
+    from video_commerce.ml.ranking_training import AttributionFacts
+
+    def example(content):
+        return SimpleNamespace(
+            observation_id="imp-1:p1",
+            impression_id="imp-1",
+            bundle=SimpleNamespace(
+                candidate=SimpleNamespace(product_id="p1", retrieval_signals={}),
+                product_metadata={"price": 9.0},
+                context={},
+                user_features=SimpleNamespace(user_id="u1", total_interactions=0),
+                as_of_ts=50.0,
+            ),
+            attribution=AttributionFacts("click", True, False),
+            multimodal_content=content,
+            candidate_embeddings={},
+        )
+
+    full = ContentFeatures(
+        content_id="v1",
+        visual_embedding=[1.0],
+        frame_embeddings=[[1.0]],
+        frame_timestamps_seconds=[0.0],
+        ocr_tracks=[{"text": "sale", "text_embedding": [0.5]}],
+        audio_features=AudioFeatures(
+            audio_transcript="hello",
+            asr_segments=[{"text": "hello", "text_embedding": [0.5]}],
+        ),
+    )
+    view = full.copy(
+        update={
+            "heavy_fields_externalized": True,
+            "frame_embeddings": [],
+            "frame_timestamps_seconds": [],
+            "ocr_tracks": [{"text": "sale"}],
+            "audio_features": AudioFeatures(
+                audio_transcript="hello", asr_segments=[{"text": "hello"}]
+            ),
+        }
+    )
+
+    schema = "ranking_v4_01_temporal_trimodal"
+    [from_full] = evaluation_rows_from_examples(
+        [], [example(full)], feature_schema_version=schema
+    )
+    [from_view] = evaluation_rows_from_examples(
+        [], [example(view)], feature_schema_version=schema
+    )
+
+    assert from_view.modality_presence == from_full.modality_presence
+    assert from_view.modality_presence["ocr"] is True
+    assert from_view.modality_presence["asr"] is True

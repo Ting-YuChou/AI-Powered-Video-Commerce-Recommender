@@ -664,3 +664,31 @@ async def test_trimodal_activation_rejects_incomplete_checkpoint_state(tmp_path)
     loader = RankingModel(config.copy(deep=True))
     with pytest.raises(RuntimeError, match="incomplete"):
         await loader.load_model(str(checkpoint_path))
+
+
+def test_trimodal_tensors_refuse_a_serving_view():
+    from video_commerce.common.models import ContentFeaturesServingViewError
+
+    assembler = RankingFeatureAssembler(FeatureExtractor())
+    bundle = FeatureBundle(
+        as_of_ts=100.0,
+        feature_definition_version="ranking_ltr_v1",
+        user_features=UserFeatures(user_id="u1", last_active=90.0),
+        product_metadata={"price": 9.0, "created_at": 50.0},
+        context={},
+        candidate=CandidateProduct(product_id="p1", combined_score=0.5, source="pit"),
+    )
+    example = RankingTrainingExample(
+        observation_id="imp-1:p1",
+        impression_id="imp-1",
+        bundle=bundle,
+        attribution=AttributionFacts("click", True, False),
+        multimodal_content=ContentFeatures(
+            content_id="v1",
+            visual_embedding=[0.0] * 512,
+            heavy_fields_externalized=True,
+        ),
+    )
+
+    with pytest.raises(ContentFeaturesServingViewError):
+        TrainingTensorBuilder(assembler).build_trimodal([example])

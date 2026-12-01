@@ -44,9 +44,11 @@ async def run(*, limit: int, apply: bool) -> int:
     upgraded = []
     skipped = {}
     try:
-        jobs = await store.list_content_jobs_missing_feature_artifact(
-            limit=limit,
-            expected_schema_version="temporal_multimodal_v3",
+        # Only rows it can upgrade: content without features, or with older
+        # ones, needs the temporal backfill first and would otherwise fill
+        # every --limit.
+        jobs = await store.list_content_jobs_with_feature_artifact_schema(
+            ("temporal_multimodal_v2",), limit=limit
         )
         for job in jobs:
             content_id = job["content_id"]

@@ -15,9 +15,13 @@ async def run(*, limit: int, enqueue: bool) -> int:
     await store.initialize()
     kafka = KafkaManager(config.kafka_config) if enqueue else None
     try:
+        # v3 rows already carry the temporal multimodal fields.
         jobs = await store.list_content_jobs_missing_feature_artifact(
             limit=limit,
-            expected_schema_version="temporal_multimodal_v2",
+            current_schema_versions=(
+                "temporal_multimodal_v2",
+                "temporal_multimodal_v3",
+            ),
         )
         if not enqueue:
             print(json.dumps({"count": len(jobs), "jobs": jobs}, indent=2))

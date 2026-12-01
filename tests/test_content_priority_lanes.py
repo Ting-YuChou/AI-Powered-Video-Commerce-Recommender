@@ -870,6 +870,7 @@ async def test_temporal_backfill_enqueues_at_low_priority(monkeypatch):
     from scripts import backfill_temporal_multimodal as backfill
 
     sent = []
+    selections = []
 
     class Store:
         def __init__(self, _config):
@@ -881,7 +882,8 @@ async def test_temporal_backfill_enqueues_at_low_priority(monkeypatch):
         async def close(self):
             return None
 
-        async def list_content_jobs_missing_feature_artifact(self, **_kwargs):
+        async def list_content_jobs_missing_feature_artifact(self, **kwargs):
+            selections.append(kwargs)
             return [
                 {
                     "content_id": "content-1",
@@ -911,3 +913,9 @@ async def test_temporal_backfill_enqueues_at_low_priority(monkeypatch):
 
     assert await backfill.run(limit=10, enqueue=True) == 0
     assert [item["priority"] for item in sent] == ["low"]
+    # Videos already at v3 have the temporal fields and are not re-run.
+    [selection] = selections
+    assert set(selection["current_schema_versions"]) == {
+        "temporal_multimodal_v2",
+        "temporal_multimodal_v3",
+    }

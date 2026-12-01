@@ -42,6 +42,7 @@ from video_commerce.ml.temporal_multimodal import pack_content_features
 from video_commerce.common.models import (
     CandidateProduct,
     ContentFeatures,
+    ContentFeaturesServingViewError,
     ProductRecommendation,
     RecommendationRequest,
     UserFeatures,
@@ -2779,11 +2780,18 @@ async def _rank_candidates_for_request(
     if content_features is not None and getattr(
         runtime.config.ranking_config, "trimodal_enabled", False
     ):
-        packed_context = pack_content_features(content_features)
-        serving_context["temporal_multimodal"] = packed_context
-        runtime.observability.record_trimodal_payload_bytes(
-            len(json_dumps(packed_context))
-        )
+        try:
+            packed_context = pack_content_features(content_features)
+        except ContentFeaturesServingViewError:
+            # A serving view leaves the frame and text embeddings in the
+            # artifact: rank without the multimodal context instead of
+            # failing the request.
+            runtime.observability.record_trimodal_context_skipped("serving_view")
+        else:
+            serving_context["temporal_multimodal"] = packed_context
+            runtime.observability.record_trimodal_payload_bytes(
+                len(json_dumps(packed_context))
+            )
     if ranking_coordinator_client_pool:
         try:
             return await _rank_candidates_coordinator(

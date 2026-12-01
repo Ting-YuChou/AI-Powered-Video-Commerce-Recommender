@@ -8,7 +8,11 @@ import pytest
 
 from video_commerce.common.feature_history_contracts import payload_sha256
 from video_commerce.common.models import ContentFeatures
-from video_commerce.ml.content_artifacts import canonical_content_feature_bytes
+from video_commerce.ml.content_artifacts import (
+    canonical_content_feature_bytes,
+    encode_content_feature_artifact_v4,
+    estimated_decoded_size,
+)
 from video_commerce.ml.candidate_embedding_sidecar import (
     CANDIDATE_SIDECAR_SCHEMA_VERSION,
     write_candidate_embedding_sidecar,
@@ -287,6 +291,89 @@ async def test_pit_reader_resolves_checksum_pinned_content_artifact(tmp_path):
             LocalObjectStorage(),
             expected_feature_definition_version=RANKING_LTR_FEATURE_DEFINITION_VERSION,
         ).read(str(latest))
+
+
+def _v4_content_reference(tmp_path, content_id="video-1"):
+    features = ContentFeatures(
+        content_id=content_id,
+        visual_embedding=[1.0, 0.5],
+        frame_embeddings=[[1.0, 0.5], [0.25, -2.0]],
+        frame_timestamps_seconds=[0.0, 3.5],
+        created_at=40.0,
+    )
+    payload = encode_content_feature_artifact_v4(features)
+    artifact = tmp_path / "content.npz"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(payload)
+    reference = {
+        "content_id": content_id,
+        "uri": str(artifact),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "schema_version": "content_feature_artifact_v4",
+        "created_at": 40.0,
+    }
+    return features, payload, reference
+
+
+@pytest.mark.asyncio
+async def test_pit_reader_resolves_a_v4_content_artifact(tmp_path):
+    features, _, reference = _v4_content_reference(tmp_path / "artifacts")
+    latest, _, _ = _write_dataset(
+        tmp_path / "pit", context={"content_feature_ref": reference}
+    )
+
+    dataset = await PitTrainingDatasetReader(
+        LocalObjectStorage(),
+        expected_feature_definition_version=RANKING_LTR_FEATURE_DEFINITION_VERSION,
+    ).read(str(latest))
+
+    content = dataset.examples[0].multimodal_content
+    assert content.frame_embeddings == features.frame_embeddings
+    assert content.frame_timestamps_seconds == [0.0, 3.5]
+    assert content.artifact_schema_version == "content_feature_artifact_v4"
+    assert content.artifact_sha256 == reference["sha256"]
+
+
+def test_pit_streaming_reader_stages_v4_content_and_budgets_its_decoded_size(
+    tmp_path,
+):
+    features, payload, reference = _v4_content_reference(tmp_path / "artifacts")
+    latest, _, _ = _write_dataset(
+        tmp_path / "dataset", context={"content_feature_ref": reference}
+    )
+    reader = PitTrainingDatasetReader(
+        LocalObjectStorage(),
+        expected_feature_definition_version=RANKING_LTR_FEATURE_DEFINITION_VERSION,
+    )
+    decoded_size = estimated_decoded_size(features)
+    # The archive is far smaller than the features it decodes to.
+    assert len(payload) < decoded_size - 1
+
+    def stage(name, cache_bytes):
+        return asyncio.run(
+            reader.validate_and_stage(
+                str(latest),
+                staging_dir=tmp_path / name,
+                batch_rows=1,
+                max_group_rows=16,
+                max_bytes=10_000_000,
+                content_cache_bytes=cache_bytes,
+            )
+        )
+
+    too_small = stage("staging-small", decoded_size - 1)
+    assert [path.name for path in (too_small.path / "content").iterdir()] == [
+        f"{reference['sha256']}.npz"
+    ]
+    [batch] = list(too_small.iter_example_batches(split="all", batch_rows=1, seed=42))
+    content = batch[0].multimodal_content
+    assert content.frame_embeddings == features.frame_embeddings
+    assert content.artifact_schema_version == "content_feature_artifact_v4"
+    assert too_small._content_cache_size == 0  # decoded size over budget
+
+    fits = stage("staging-fits", decoded_size)
+    list(fits.iter_example_batches(split="all", batch_rows=1, seed=42))
+    assert fits._content_cache_size == decoded_size
 
 
 @pytest.mark.asyncio
