@@ -19,6 +19,11 @@ from pathlib import Path
 import logging
 from urllib.parse import urlparse
 
+from video_commerce.common.content_priority import (
+    CONTENT_PRIORITIES,
+    content_priority_rank,
+)
+
 logger = logging.getLogger(__name__)
 
 # Largest object a single S3 CopyObject call can copy.
@@ -1989,7 +1994,40 @@ class KafkaConfig(BaseSettings):
         "user-interactions", description="User interactions topic"
     )
     video_processing_topic: str = Field(
-        "video-processing-tasks", description="Video processing tasks topic"
+        "video-processing-tasks",
+        description="Video processing tasks topic (the normal lane with priority lanes)",
+    )
+    video_processing_high_topic: str = Field(
+        "video-processing-tasks-high",
+        description="High-priority video processing lane",
+    )
+    video_processing_low_topic: str = Field(
+        "video-processing-tasks-low",
+        description="Low-priority video processing lane",
+    )
+    # Priority lanes (docs/operations/event-and-artifact-reliability.md).
+    video_priority_lanes_enabled: bool = Field(
+        False,
+        description=(
+            "Route content tasks to the high/normal/low topic by priority; "
+            "content workers then consume all three lanes, higher lanes first"
+        ),
+    )
+    video_priority_lanes_consumer_enabled: bool = Field(
+        False,
+        description=(
+            "Content workers consume all three lanes even when producers do not "
+            "route to them: before the rollout, and to drain the lanes after a "
+            "rollback"
+        ),
+    )
+    priority_starvation_limit: int = Field(
+        8,
+        ge=1,
+        description=(
+            "After this many consecutive tasks from higher lanes, a content "
+            "worker takes one waiting task from a lower lane"
+        ),
     )
     recommendation_events_topic: str = Field(
         "recommendation-events", description="Recommendation events topic"
@@ -2080,6 +2118,28 @@ class KafkaConfig(BaseSettings):
     max_in_flight_requests: int = Field(
         5, description="Max in-flight requests per connection"
     )
+
+    def video_processing_lane_topics(self) -> List[str]:
+        """The video processing topics in lane order: high, normal, low."""
+        topics = {
+            "high": self.video_processing_high_topic,
+            "normal": self.video_processing_topic,
+            "low": self.video_processing_low_topic,
+        }
+        return [topics[priority] for priority in CONTENT_PRIORITIES]
+
+    def video_processing_topic_for(self, priority: Any) -> str:
+        """The topic a content task of this priority is published to."""
+        if not self.video_priority_lanes_enabled:
+            return self.video_processing_topic
+        lanes = self.video_processing_lane_topics()
+        return lanes[content_priority_rank(priority)]
+
+    def video_processing_consumed_topics(self) -> List[str]:
+        """The topics content workers subscribe to, highest lane first."""
+        if self.video_priority_lanes_enabled or self.video_priority_lanes_consumer_enabled:
+            return self.video_processing_lane_topics()
+        return [self.video_processing_topic]
 
     class Config:
         env_prefix = "KAFKA_"
@@ -3283,6 +3343,12 @@ class Config:
             errors.append("Speech-to-text maximum transcript length must be positive")
         if self.kafka_config.consumer_max_poll_interval_ms <= 0:
             errors.append("Kafka consumer maximum poll interval must be positive")
+        lane_topics = self.kafka_config.video_processing_consumed_topics()
+        if len(set(lane_topics)) != len(lane_topics):
+            errors.append(
+                "KAFKA_VIDEO_PROCESSING_HIGH_TOPIC, KAFKA_VIDEO_PROCESSING_TOPIC and "
+                "KAFKA_VIDEO_PROCESSING_LOW_TOPIC must be three different topics"
+            )
         topology = self.service_topology_config
         if (
             topology.interaction_ingest_publish_timeout_ms

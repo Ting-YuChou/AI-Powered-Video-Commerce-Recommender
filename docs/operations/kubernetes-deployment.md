@@ -48,6 +48,8 @@ chart's `kafkaTopicInitJob.topics` is the full list:
 
 - `user-interactions`
 - `video-processing-tasks`
+- `video-processing-tasks-high` and `video-processing-tasks-low` (priority
+  lanes, `external.kafka.videoPriorityLanesEnabled`)
 - `recommendation-events`
 - `feature-updates`
 - `feature-history-snapshots`

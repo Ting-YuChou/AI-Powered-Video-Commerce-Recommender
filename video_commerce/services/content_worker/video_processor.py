@@ -3,7 +3,8 @@ Video Processor Worker
 ======================
 
 Kafka consumer worker that processes video content uploaded by users.
-Consumes messages from the video-processing-tasks topic and extracts
+Consumes messages from the video-processing-tasks topic (or, with priority
+lanes, from its high, normal, and low topics, higher lanes first) and extracts
 multi-modal features using CLIP, OCR, and audio analysis.
 
 Usage:
@@ -27,6 +28,7 @@ from video_commerce.data_plane.kafka_client import (
     KafkaConsumerClient,
     KafkaManager,
     NonRetryableProcessingError,
+    PriorityLaneConsumer,
     get_kafka_manager,
 )
 from video_commerce.common.config import (
@@ -82,6 +84,29 @@ def _is_missing_remote_object_error(exc: BaseException) -> bool:
     status = (response.get("ResponseMetadata", {}) or {}).get("HTTPStatusCode")
     code = str((response.get("Error", {}) or {}).get("Code") or "")
     return status == 404 or code in {"404", "NoSuchKey", "NotFound"}
+
+
+def create_content_task_consumer(
+    kafka_config: KafkaConfig, observability=None
+) -> KafkaConsumerClient:
+    """The content task consumer: priority lanes when enabled, else one topic.
+
+    Both use the same consumer group, so switching keeps the committed offsets
+    of the normal topic, and a rolling update can mix the two.
+    """
+    group_id = f"{kafka_config.consumer_group_id}-video-processor"
+    topics = kafka_config.video_processing_consumed_topics()
+    if len(topics) > 1:
+        return PriorityLaneConsumer(
+            kafka_config,
+            topics,
+            group_id=group_id,
+            observability=observability,
+            starvation_limit=kafka_config.priority_starvation_limit,
+        )
+    return KafkaConsumerClient(
+        kafka_config, group_id=group_id, observability=observability
+    )
 
 
 def classify_content_failure(exc: BaseException) -> BaseException:
@@ -170,16 +195,14 @@ class VideoProcessorWorker:
         await self.content_processor.load_models()
 
         # Initialize Kafka consumer
-        self.consumer = KafkaConsumerClient(
-            self.kafka_config,
-            group_id=f"{self.kafka_config.consumer_group_id}-video-processor",
-            observability=self.observability,
+        self.consumer = create_content_task_consumer(
+            self.kafka_config, observability=self.observability
         )
-        self.consumer.register_handler(
-            self.kafka_config.video_processing_topic, self._handle_video_task
-        )
+        topics = self.kafka_config.video_processing_consumed_topics()
+        for topic in topics:
+            self.consumer.register_handler(topic, self._handle_video_task)
 
-        await self.consumer.start([self.kafka_config.video_processing_topic])
+        await self.consumer.start(topics)
 
         logger.info("Video processor components initialized successfully")
 
@@ -298,6 +321,8 @@ class VideoProcessorWorker:
                     self.observability.record_content_processing("projection_repair")
                     return
                 lease_acquired = True
+                if claim.get("attempts") == 1:
+                    self._record_queue_wait(priority, value)
                 lease_task = asyncio.create_task(
                     self._renew_processing_lease(
                         content_id=content_id,
@@ -543,6 +568,14 @@ class VideoProcessorWorker:
                     logger.debug(f"Cleaned up materialized file: {processing_path}")
             except Exception as e:
                 logger.warning(f"Failed to cleanup file {processing_path}: {e}")
+
+    def _record_queue_wait(self, priority: Any, task: Dict[str, Any]) -> None:
+        """Seconds from staging the task to the first worker starting it."""
+        try:
+            waited = time.time() - float(task.get("occurred_at"))
+        except (TypeError, ValueError):
+            return
+        self.observability.record_content_queue_wait(priority, waited)
 
     def _record_modality_outcomes(self, features: ContentFeatures) -> bool:
         """Count per-modality outcomes; return whether the visual vector is real."""

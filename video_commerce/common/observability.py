@@ -25,6 +25,11 @@ from prometheus_client import (
     start_http_server,
 )
 
+from video_commerce.common.content_priority import (
+    CONTENT_PRIORITIES,
+    normalize_content_priority,
+)
+
 
 request_id_ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     "request_id", default="-"
@@ -895,6 +900,22 @@ class ObservabilityManager:
             ["reason"],
             registry=self.registry,
         )
+        self.content_queue_wait_seconds = Histogram(
+            "video_commerce_content_queue_wait_seconds",
+            "Time from staging a content task to a worker first starting it, "
+            "by priority",
+            ["priority"],
+            buckets=(1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200),
+            registry=self.registry,
+        )
+        self.content_oldest_queued_seconds = Gauge(
+            "video_commerce_content_oldest_queued_seconds",
+            "How long the oldest queued content task has waited for a worker, "
+            "by priority (0 when none is queued)",
+            ["priority"],
+            registry=self.registry,
+            multiprocess_mode="mostrecent",
+        )
         self.content_orphan_objects = Gauge(
             "content_orphan_objects",
             "Managed upload objects without a durable content job",
@@ -1507,6 +1528,17 @@ class ObservabilityManager:
 
     def record_content_task_publish_retry(self, reason: str) -> None:
         self.content_task_publish_retries_total.labels(reason=str(reason)).inc()
+
+    def record_content_queue_wait(self, priority: Any, seconds: float) -> None:
+        self.content_queue_wait_seconds.labels(
+            priority=normalize_content_priority(priority)
+        ).observe(max(0.0, float(seconds)))
+
+    def update_content_oldest_queued(self, ages: Dict[str, float]) -> None:
+        for priority in CONTENT_PRIORITIES:
+            self.content_oldest_queued_seconds.labels(priority=priority).set(
+                max(0.0, float(ages.get(priority, 0.0)))
+            )
 
     def update_content_orphans(
         self, *, orphan_objects: int, deleted_objects: int

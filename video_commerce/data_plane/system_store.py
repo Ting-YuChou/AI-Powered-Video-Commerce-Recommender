@@ -38,6 +38,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    SmallInteger,
     String,
     Text,
     and_,
@@ -60,6 +61,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from video_commerce.common.config import DatabaseConfig
+from video_commerce.common.content_priority import (
+    CONTENT_PRIORITIES,
+    content_priority_rank,
+    normalize_content_priority,
+)
 from video_commerce.common.feature_history_contracts import (
     build_catalog_feature_event,
     payload_sha256,
@@ -119,6 +125,15 @@ class PreparedContentTask:
     pipeline_version: str
     payload_hash: str
     payload: Dict[str, Any]
+
+    @property
+    def priority_rank(self) -> int:
+        """Outbox claim order: the lane the task is published to (0 is high)."""
+        return content_priority_rank(self.payload.get("priority"))
+
+
+# migrations/postgres/015_content_priority_lanes.sql
+CONTENT_OUTBOX_CLAIM_ORDER_INDEX = "ix_content_task_outbox_claim_order"
 
 
 async def _database_now(session) -> datetime:
@@ -912,6 +927,10 @@ class ContentTaskOutbox(Base):
         DateTime(timezone=True), nullable=True
     )
     terminal_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Claim order (migration 015): 0 high, 1 normal, 2 low.
+    priority_rank: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=1, server_default="1"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1750,7 +1769,7 @@ class SystemStore:
         )
 
     async def _ensure_content_reliability_schema(self, conn) -> None:
-        """Apply migrations 013 and 014 additively for existing content tables."""
+        """Apply migrations 013 to 015 additively for existing content tables."""
         await self._add_missing_columns(
             conn,
             "content_jobs",
@@ -1793,6 +1812,22 @@ class SystemStore:
             f"CREATE INDEX IF NOT EXISTS {CONTENT_AWAITING_UPLOAD_INDEX} "
             "ON content_jobs (upload_expires_at) "
             f"WHERE status = '{CONTENT_AWAITING_UPLOAD_STATUS}'",
+        )
+        # migrations/postgres/015_content_priority_lanes.sql. A constant default
+        # makes the ALTER metadata-only. Tasks already waiting keep rank 1
+        # (normal) here; only the migration ranks them, so this transaction
+        # does not rewrite outbox rows while it holds the table's lock.
+        await self._add_missing_columns(
+            conn,
+            "content_task_outbox",
+            {"priority_rank": "SMALLINT NOT NULL DEFAULT 1"},
+        )
+        await self._create_index_if_missing(
+            conn,
+            CONTENT_OUTBOX_CLAIM_ORDER_INDEX,
+            f"CREATE INDEX IF NOT EXISTS {CONTENT_OUTBOX_CLAIM_ORDER_INDEX} "
+            "ON content_task_outbox (priority_rank, created_at, event_id) "
+            "WHERE published_at IS NULL AND terminal_at IS NULL",
         )
 
     async def _ensure_partitioned_interaction_events(self, conn) -> None:
@@ -3448,6 +3483,7 @@ class SystemStore:
                 pipeline_version=task.pipeline_version,
                 payload_hash=task.payload_hash,
                 event_payload=task.payload,
+                priority_rank=task.priority_rank,
                 next_attempt_at=now,
             )
             .on_conflict_do_nothing(index_elements=[ContentTaskOutbox.event_id])
@@ -3584,6 +3620,7 @@ class SystemStore:
                 pipeline_version=task.pipeline_version,
                 payload_hash=task.payload_hash,
                 event_payload=task.payload,
+                priority_rank=task.priority_rank,
                 next_attempt_at=now,
             )
             .on_conflict_do_nothing(index_elements=[ContentTaskOutbox.event_id])
@@ -3667,7 +3704,12 @@ class SystemStore:
                     ContentTaskOutbox.claim_expires_at < now,
                 ),
             )
-            .order_by(ContentTaskOutbox.created_at, ContentTaskOutbox.event_id)
+            # Higher-priority tasks first, then oldest first.
+            .order_by(
+                ContentTaskOutbox.priority_rank,
+                ContentTaskOutbox.created_at,
+                ContentTaskOutbox.event_id,
+            )
             .limit(max(1, int(batch_size)))
             .with_for_update(skip_locked=True)
         )
@@ -3731,11 +3773,16 @@ class SystemStore:
             )
             content_id = result.scalar_one_or_none()
             if content_id is not None:
+                # Only a job still waiting for this publish becomes queued: a
+                # worker may already have claimed it (the publish was acked
+                # before this mark), or a re-publish after a lost mark may
+                # find it finished. Neither must go back to queued.
                 await session.execute(
                     update(ContentJob)
                     .where(
                         ContentJob.content_id == content_id,
                         ContentJob.task_event_id == event_id,
+                        ContentJob.status == "pending_publish",
                     )
                     .values(status="queued", error_message=None, updated_at=now)
                 )
@@ -3782,6 +3829,44 @@ class SystemStore:
             ).one()
         age = max(0.0, (now - oldest).total_seconds()) if oldest else 0.0
         return {"pending": int(pending or 0), "oldest_age_seconds": age}
+
+    async def get_content_oldest_queued_seconds(self) -> Dict[str, float]:
+        """How long the oldest ``queued`` job of each priority has waited.
+
+        A job is ``queued`` from its Kafka publish (which sets ``updated_at``)
+        until a worker claims it, so this is time spent waiting for a worker.
+        A queued job whose run already completed is left out: it is not
+        waiting, and its next delivery marks it completed. Every priority is
+        reported, with 0 when none is queued.
+        """
+        ages = {priority: 0.0 for priority in CONTENT_PRIORITIES}
+        if not self.enabled:
+            return ages
+        now = _utc_now()
+        run_completed = (
+            select(ContentProcessingRun.content_id)
+            .where(
+                ContentProcessingRun.content_id == ContentJob.content_id,
+                ContentProcessingRun.task_event_id == ContentJob.task_event_id,
+                ContentProcessingRun.status == "completed",
+            )
+            .exists()
+        )
+        async with self.session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(ContentJob.priority, func.min(ContentJob.updated_at))
+                    .where(ContentJob.status == "queued", ~run_completed)
+                    .group_by(ContentJob.priority)
+                )
+            ).all()
+        self._update_pool_metrics()
+        for priority, oldest in rows:
+            if oldest is None:
+                continue
+            key = normalize_content_priority(priority)
+            ages[key] = max(ages[key], (now - oldest).total_seconds())
+        return ages
 
     async def mark_content_task_missing_object(
         self, event_id: str, *, worker_id: str
@@ -3868,6 +3953,18 @@ class SystemStore:
                 with_for_update=True,
             )
             if row is not None and row.status == "completed":
+                # A redelivery of a finished task. Its job can still say it is
+                # waiting: marked queued by a publish acknowledged before the
+                # run finished (before that mark was fixed), or republished by
+                # hand. Finish it too.
+                if job is not None and job.status in (
+                    "pending_publish",
+                    "queued",
+                    "processing",
+                ):
+                    job.status = "completed"
+                    job.error_message = None
+                    job.updated_at = now
                 return {
                     "outcome": "completed",
                     "artifact_uri": row.artifact_uri,
@@ -3905,6 +4002,7 @@ class SystemStore:
                 row.lease_owner = worker_id
                 row.lease_expires_at = lease_until
                 row.updated_at = now
+            attempts = int(row.attempts)
             await session.execute(
                 update(ContentJob)
                 .where(
@@ -3927,7 +4025,12 @@ class SystemStore:
                 )
             )
         self._update_pool_metrics()
-        return {"outcome": "acquired", "lease_expires_at": lease_until}
+        # attempts == 1: no worker has started this task before.
+        return {
+            "outcome": "acquired",
+            "lease_expires_at": lease_until,
+            "attempts": attempts,
+        }
 
     async def renew_content_processing_lease(
         self,

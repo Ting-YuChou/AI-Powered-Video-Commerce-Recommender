@@ -40,6 +40,7 @@ from video_commerce.data_plane.object_storage import (
     ObjectStorage,
     UploadObjectChanged,
 )
+from video_commerce.common.content_priority import CONTENT_PRIORITIES
 from video_commerce.common.service_common import (
     RedisRateLimiter,
     add_inner_http_middleware,
@@ -700,7 +701,7 @@ def _has_admin_scope(claims: Dict[str, Any]) -> bool:
     return required in _token_scopes(claims)
 
 
-UPLOAD_PRIORITIES = frozenset({"low", "normal", "high"})
+UPLOAD_PRIORITIES = frozenset(CONTENT_PRIORITIES)
 
 
 def _effective_upload_priority(request: Request, requested: str) -> str:

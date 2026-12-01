@@ -1315,3 +1315,281 @@ def test_direct_upload_reserve_finalize_and_expire_in_postgres():
             await store.close()
 
     asyncio.run(exercise())
+
+
+def test_priority_lane_migration_is_additive():
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "migrations/postgres/015_content_priority_lanes.sql"
+    ).read_text(encoding="utf-8")
+
+    assert (
+        "ADD COLUMN IF NOT EXISTS priority_rank SMALLINT NOT NULL DEFAULT 1"
+        in migration
+    )
+    assert "WHEN 'high' THEN 0 ELSE 2 END" in migration
+    # Built without blocking uploads (the outbox takes inserts meanwhile).
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_content_task_outbox_claim_order"
+        in migration
+    )
+    assert "WHERE published_at IS NULL AND terminal_at IS NULL" in migration
+    # Only tasks still waiting to be published are ranked.
+    assert "WHERE published_at IS NULL\n  AND terminal_at IS NULL" in migration
+    assert "DROP " not in migration.upper()
+
+
+def test_outbox_rows_carry_the_task_priority_rank():
+    columns = {column.key for column in inspect(ContentTaskOutbox).columns}
+    assert "priority_rank" in columns
+    for priority, rank in (("high", 0), ("normal", 1), ("low", 2), ("bogus", 1)):
+        task = prepare_content_task(
+            content_id="content-1",
+            pipeline_version="pipeline-v1",
+            storage_path="s3://uploads/content-1.mp4",
+            filename="clip.mp4",
+            user_id="user-1",
+            priority=priority,
+            request_id="request-1",
+            timestamp=100.0,
+        )
+        assert task.priority_rank == rank
+
+
+def _priority_task(content_id, priority):
+    return prepare_content_task(
+        content_id=content_id,
+        pipeline_version="pipeline-v1",
+        storage_path=f"s3://uploads/{content_id}.mp4",
+        filename="clip.mp4",
+        user_id="user-1",
+        priority=priority,
+        request_id="request-1",
+        timestamp=100.0,
+    )
+
+
+async def _stage_priority_task(store, content_id, priority):
+    task = _priority_task(content_id, priority)
+    await store.stage_content_task(
+        task,
+        filename="clip.mp4",
+        storage_path=task.payload["file_path"],
+        user_id="user-1",
+        priority=priority,
+        request_id="request-1",
+    )
+    return task
+
+
+def test_outbox_claims_higher_priority_tasks_first():
+    from sqlalchemy import select
+
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        suffix = uuid.uuid4().hex
+        ids = {
+            name: f"content-rank-{name}-{suffix}"
+            for name in ("low", "normal", "high", "direct")
+        }
+        await store.initialize()
+        try:
+            for priority in ("low", "normal", "high"):
+                await _stage_priority_task(store, ids[priority], priority)
+            # A high direct upload finalized last still claims before normal.
+            await store.reserve_direct_upload(
+                content_id=ids["direct"],
+                filename="clip.mp4",
+                user_id="user-1",
+                priority="high",
+                request_id="request-1",
+                incoming_uri=f"s3://uploads/incoming/{ids['direct']}.mp4",
+                declared_size_bytes=5,
+                declared_content_type="video/mp4",
+                upload_expires_at=time.time() + 900,
+                max_pending_per_user=5,
+                complete_grace_seconds=3600,
+            )
+            direct = _priority_task(ids["direct"], "high")
+            finalized, _ = await store.finalize_direct_upload(
+                direct, storage_path=direct.payload["file_path"]
+            )
+            assert finalized is True
+
+            async with store.session_factory() as session:
+                ranks = dict(
+                    (
+                        await session.execute(
+                            select(
+                                ContentTaskOutbox.content_id,
+                                ContentTaskOutbox.priority_rank,
+                            ).where(ContentTaskOutbox.content_id.in_(ids.values()))
+                        )
+                    ).all()
+                )
+            assert ranks == {
+                ids["high"]: 0,
+                ids["direct"]: 0,
+                ids["normal"]: 1,
+                ids["low"]: 2,
+            }
+
+            claimed = await store.claim_content_task_outbox(
+                worker_id=f"publisher-{suffix}", batch_size=1000, lease_seconds=60
+            )
+            ours = [
+                event["content_id"]
+                for event in claimed
+                if event["content_id"] in ids.values()
+            ]
+            assert ours == [ids["high"], ids["direct"], ids["normal"], ids["low"]]
+        finally:
+            await _cleanup_content(store, list(ids.values()))
+            await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_late_publish_mark_does_not_move_a_started_job_back_to_queued():
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        content_id = f"content-late-mark-{uuid.uuid4().hex}"
+        await store.initialize()
+        try:
+            task = await _stage_priority_task(store, content_id, "high")
+            assert await store.claim_content_task_outbox_event(
+                task.event_id, worker_id="publisher-1", lease_seconds=60
+            )
+            # Kafka acked the publish and a worker started before the mark.
+            run = await store.claim_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                task_event_id=task.event_id,
+                worker_id="worker-1",
+                lease_seconds=60,
+            )
+            assert run["outcome"] == "acquired"
+            assert run["attempts"] == 1
+            assert await store.mark_content_task_outbox_published(
+                task.event_id, worker_id="publisher-1"
+            )
+            assert (await store.get_content_job(content_id))["status"] == "processing"
+
+            assert await store.fail_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                worker_id="worker-1",
+                error="retry",
+            )
+            retry = await store.claim_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                task_event_id=task.event_id,
+                worker_id="worker-1",
+                lease_seconds=60,
+            )
+            assert retry["attempts"] == 2
+        finally:
+            await _cleanup_content(store, [content_id])
+            await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_oldest_queued_age_is_reported_per_priority():
+    from sqlalchemy import text
+
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        content_id = f"content-queued-{uuid.uuid4().hex}"
+        await store.initialize()
+        try:
+            task = await _stage_priority_task(store, content_id, "high")
+            assert await store.claim_content_task_outbox_event(
+                task.event_id, worker_id="publisher-1", lease_seconds=60
+            )
+            assert await store.mark_content_task_outbox_published(
+                task.event_id, worker_id="publisher-1"
+            )
+            assert (await store.get_content_job(content_id))["status"] == "queued"
+            async with store.session_factory.begin() as session:
+                await session.execute(
+                    text(
+                        "UPDATE content_jobs "
+                        "SET updated_at = now() - interval '400 seconds' "
+                        "WHERE content_id = :id"
+                    ),
+                    {"id": content_id},
+                )
+
+            ages = await store.get_content_oldest_queued_seconds()
+
+            assert set(ages) == {"high", "normal", "low"}
+            assert ages["high"] >= 400
+        finally:
+            await _cleanup_content(store, [content_id])
+            await store.close()
+
+    asyncio.run(exercise())
+
+
+def test_a_queued_job_whose_run_completed_is_not_waiting():
+    from sqlalchemy import text
+
+    store = _postgres_store()
+
+    async def exercise() -> None:
+        content_id = f"content-done-queued-{uuid.uuid4().hex}"
+        await store.initialize()
+        try:
+            task = await _stage_priority_task(store, content_id, "high")
+            run = await store.claim_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                task_event_id=task.event_id,
+                worker_id="worker-1",
+                lease_seconds=60,
+            )
+            assert run["outcome"] == "acquired"
+            assert await store.complete_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                worker_id="worker-1",
+                features={"content_id": content_id, "visual_embedding": [0.1]},
+                schema_version="temporal_multimodal_v2",
+                artifact_uri=None,
+                artifact_sha256=None,
+            )
+            # Marked queued after the run finished (a publish acknowledged
+            # before the mark was fixed, or a task republished by hand).
+            async with store.session_factory.begin() as session:
+                await session.execute(
+                    text(
+                        "UPDATE content_jobs SET status = 'queued', "
+                        "updated_at = now() - interval '100000 seconds' "
+                        "WHERE content_id = :id"
+                    ),
+                    {"id": content_id},
+                )
+
+            # Not counted as a task waiting for a worker ...
+            assert (await store.get_content_oldest_queued_seconds())["high"] < 100000
+
+            # ... and finished when the task is delivered again.
+            redelivered = await store.claim_content_processing_run(
+                content_id=content_id,
+                pipeline_version="pipeline-v1",
+                task_event_id=task.event_id,
+                worker_id="worker-2",
+                lease_seconds=60,
+            )
+            assert redelivered["outcome"] == "completed"
+            assert (await store.get_content_job(content_id))["status"] == "completed"
+        finally:
+            await _cleanup_content(store, [content_id])
+            await store.close()
+
+    asyncio.run(exercise())

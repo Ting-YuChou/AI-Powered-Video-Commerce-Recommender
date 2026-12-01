@@ -535,6 +535,16 @@ groups:
           description: Durable uploads are waiting for Kafka publication; inspect the publisher and broker.
           runbook_url: https://github.com/Ting-YuChou/AI-Powered-Video-Commerce-Recommender/blob/main/docs/operations/alert-runbooks.md#contenttaskoutboxbacklog
 
+      - alert: ContentHighPriorityQueueStale
+        expr: max by (job) (video_commerce_content_oldest_queued_seconds{priority="high"}) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: A high-priority content task has waited over 5 minutes for a worker
+          description: High-priority uploads are queued in Kafka but no content worker has started them; check worker capacity, lane consumption, and long-running tasks.
+          runbook_url: https://github.com/Ting-YuChou/AI-Powered-Video-Commerce-Recommender/blob/main/docs/operations/alert-runbooks.md#contenthighpriorityqueuestale
+
       - alert: ContentUploadObjectMissing
         expr: increase(content_task_publish_retries_total{reason="missing_object"}[10m]) > 0
         for: 1m

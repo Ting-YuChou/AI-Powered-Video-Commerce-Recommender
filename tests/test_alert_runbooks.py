@@ -120,6 +120,7 @@ def test_new_and_changed_alerts_have_promtool_cases():
         "CatalogOutboxTerminal",
         "ContentProcessingRedrivesExhausted",
         "ContentZeroNormEmbeddings",
+        "ContentHighPriorityQueueStale",
         "PitRunWaitingForMaterializer",
         "KnownUserFeaturesMissing",
     ):
