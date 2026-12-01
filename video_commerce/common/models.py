@@ -600,6 +600,13 @@ class ContentFeatures(BaseModel):
     artifact_created_at: Optional[float] = Field(
         None, description="Immutable artifact creation time"
     )
+    heavy_fields_externalized: bool = Field(
+        False,
+        description=(
+            "Serving view: frame embeddings, frame timestamps, and OCR/ASR text "
+            "embeddings were left out; the artifact holds the full features"
+        ),
+    )
     audio_features: Optional[AudioFeatures] = Field(
         None, description="Audio analysis features"
     )
@@ -625,6 +632,25 @@ class ContentFeatures(BaseModel):
     created_at: float = Field(
         default_factory=time.time, description="Feature extraction timestamp"
     )
+
+
+class ContentFeaturesServingViewError(ValueError):
+    """Full content features were needed, but a serving view was given."""
+
+
+def require_full_content_features(features: Any, purpose: str) -> None:
+    """Refuse a serving view where frame, OCR, or ASR embeddings are read.
+
+    A serving view keeps the fields online serving reads and leaves the heavy
+    ones in the immutable artifact. Its empty lists do not mean the video had
+    no frames or text, so code that reads them must load the artifact instead.
+    """
+    if getattr(features, "heavy_fields_externalized", False):
+        raise ContentFeaturesServingViewError(
+            f"{purpose} needs the full content features; "
+            f"{getattr(features, 'content_id', '?')} is a serving view "
+            "(load its artifact)"
+        )
 
 
 class RealtimeWindowFeatures(BaseModel):

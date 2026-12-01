@@ -4,6 +4,7 @@ import pytest
 
 from video_commerce.common.cache_codec import pack_cache_payload
 from video_commerce.common.config import CacheConfig, RedisConfig
+from video_commerce.data_plane import feature_store as feature_store_module
 from video_commerce.data_plane.feature_store import FeatureStore
 from video_commerce.common.models import ContentFeatures
 
@@ -679,3 +680,179 @@ def test_known_user_missing_counter_is_exported():
         )
         == 1.0
     )
+
+
+def _content(index):
+    return ContentFeatures(content_id=f"c{index}", visual_embedding=[float(index)])
+
+
+@pytest.mark.asyncio
+async def test_content_features_in_memory_are_bounded_without_a_snapshot(
+    monkeypatch,
+):
+    # Content workers and backfills store every video they process and never
+    # load a snapshot: only recently used features stay in memory.
+    monkeypatch.setattr(feature_store_module, "CONTENT_FEATURES_MEMORY_CACHE_ITEMS", 3)
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    fake = FakeRedis()
+    store.redis_client = fake
+
+    for index in range(5):
+        await store.store_content_features(f"c{index}", _content(index))
+    assert list(store._content_features_memory_cache) == ["c2", "c3", "c4"]
+
+    # Reading an entry keeps it; storing another drops the least recent.
+    assert (await store.get_content_features("c2")).visual_embedding == [2.0]
+    await store.store_content_features("c5", _content(5))
+    assert list(store._content_features_memory_cache) == ["c4", "c2", "c5"]
+
+    # A dropped entry is read from Redis again.
+    fake.get_calls.clear()
+    assert (await store.get_content_features("c0")).visual_embedding == [0.0]
+    assert fake.get_calls == ["cf:c0"]
+    assert list(store._content_features_memory_cache) == ["c2", "c5", "c0"]
+
+
+@pytest.mark.asyncio
+async def test_recommendation_keeps_as_many_features_as_its_snapshot(monkeypatch):
+    # With the snapshot turned off, the cache still serves repeated reads.
+    monkeypatch.setattr(feature_store_module, "CONTENT_FEATURES_MEMORY_CACHE_ITEMS", 2)
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    store.redis_client = FakeRedis()
+    store.configure_content_feature_snapshot(enabled=False, max_items=4)
+
+    for index in range(5):
+        await store.store_content_features(f"c{index}", _content(index))
+
+    assert list(store._content_features_memory_cache) == ["c1", "c2", "c3", "c4"]
+
+
+@pytest.mark.asyncio
+async def test_without_a_snapshot_limit_only_an_enabled_snapshot_is_unbounded(
+    monkeypatch,
+):
+    monkeypatch.setattr(feature_store_module, "CONTENT_FEATURES_MEMORY_CACHE_ITEMS", 2)
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    store.redis_client = FakeRedis()
+
+    store.configure_content_feature_snapshot(enabled=False, max_items=0)
+    for index in range(4):
+        await store.store_content_features(f"c{index}", _content(index))
+    assert list(store._content_features_memory_cache) == ["c2", "c3"]
+
+    # An unlimited snapshot fills the cache with all of Redis.
+    store.configure_content_feature_snapshot(enabled=True, max_items=0)
+    for index in range(4):
+        await store.store_content_features(f"c{index}", _content(index))
+    assert len(store._content_features_memory_cache) == 4
+
+
+@pytest.mark.asyncio
+async def test_known_content_ids_are_kept_only_once_a_snapshot_has_loaded():
+    # Content workers never load a snapshot: their id set must not grow.
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    fake = FakeRedis()
+    store.redis_client = fake
+    for index in range(3):
+        await store.store_content_features(f"c{index}", _content(index))
+    assert store._known_content_feature_ids == set()
+
+    store.configure_content_feature_snapshot(enabled=True, max_items=100)
+    await store.refresh_content_feature_snapshot()
+    await store.store_content_features("c3", _content(3))
+    assert store._known_content_feature_ids == {"c0", "c1", "c2", "c3"}
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_keeps_content_stored_while_it_ran(monkeypatch):
+    store = FeatureStore(RedisConfig(), CacheConfig())
+
+    class StoreDuringRefresh(FakeRedis):
+        stored = False
+
+        async def mget(self, keys):
+            values = await super().mget(keys)
+            if not self.stored:
+                # SCAN has passed: "late" is not among the keys it loads.
+                self.stored = True
+                await store.store_content_features("late", _content(9))
+                # A newer copy than the one this batch read for c0.
+                await store.store_content_features(
+                    "c0", ContentFeatures(content_id="c0", visual_embedding=[7.0])
+                )
+            return values
+
+    fake = StoreDuringRefresh()
+    store.redis_client = fake
+    for index in range(2):
+        fake.data[f"cf:c{index}"] = pack_cache_payload(
+            "content_features", _content(index).dict()
+        )
+    store.configure_content_feature_snapshot(enabled=True, max_items=100)
+
+    await store.refresh_content_feature_snapshot()  # the first load
+    assert store._known_content_feature_ids == {"c0", "c1", "late"}
+    fake.get_calls.clear()
+    assert (await store.get_content_features("late")).visual_embedding == [9.0]
+    assert (await store.get_content_features("c0")).visual_embedding == [7.0]
+    assert fake.get_calls == []
+    assert list(store._content_features_memory_cache)[-2:] == ["late", "c0"]
+
+    # A later refresh, with the snapshot already loaded, keeps them too.
+    fake.stored = False
+    del fake.data["cf:late"]  # stored again during the refresh below
+    await store.refresh_content_feature_snapshot()
+    assert "late" in store._known_content_feature_ids
+    assert (await store.get_content_features("late")).visual_embedding == [9.0]
+    assert store._content_feature_refresh_marks == []
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_without_configuration_keeps_its_snapshot(monkeypatch):
+    monkeypatch.setattr(feature_store_module, "CONTENT_FEATURES_MEMORY_CACHE_ITEMS", 2)
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    fake = FakeRedis()
+    store.redis_client = fake
+    for index in range(5):
+        fake.data[f"cf:c{index}"] = pack_cache_payload(
+            "content_features", _content(index).dict()
+        )
+
+    assert await store.refresh_content_feature_snapshot() == 5
+    await store.store_content_features("c5", _content(5))
+
+    assert list(store._content_features_memory_cache) == [
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_snapshot_sets_the_memory_bound(monkeypatch):
+    monkeypatch.setattr(feature_store_module, "CONTENT_FEATURES_MEMORY_CACHE_ITEMS", 2)
+    store = FeatureStore(RedisConfig(), CacheConfig())
+    fake = FakeRedis()
+    store.redis_client = fake
+    for index in range(4):
+        fake.data[f"cf:c{index}"] = pack_cache_payload(
+            "content_features", _content(index).dict()
+        )
+    store.configure_content_feature_snapshot(enabled=True, max_items=5)
+
+    assert await store.refresh_content_feature_snapshot() == 4
+    # The snapshot is larger than the default bound and stays whole.
+    assert list(store._content_features_memory_cache) == ["c0", "c1", "c2", "c3"]
+
+    await store.store_content_features("c4", _content(4))
+    await store.store_content_features("c5", _content(5))
+    assert list(store._content_features_memory_cache) == [
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+    ]

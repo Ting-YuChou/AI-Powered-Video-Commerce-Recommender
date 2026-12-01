@@ -53,8 +53,11 @@
 
 ## Version and rollout contract
 
-- Content schema: `temporal_multimodal_v2`; immutable envelope schema:
-  `content_feature_artifact_v2`.
+- Content schema: `temporal_multimodal_v2` (v3 adds the visual retrieval
+  embedding). Immutable envelope schemas: `content_feature_artifact_v2` and
+  `_v3` are canonical JSON; `content_feature_artifact_v4` is an `.npz` archive
+  (see [Content feature artifacts](../operations/event-and-artifact-reliability.md#content-feature-artifacts)).
+  Readers accept all three; writers still publish JSON.
 - Ranking feature schema: `ranking_v4_01_temporal_trimodal`.
 - Ranking runtime supports payload versions 1 through 4. V4 carries bounded
   fp16 tensors plus timestamps and masks in `multimodal_context`; it never
@@ -78,9 +81,12 @@
   enabling content backfill. Preview with
   `python scripts/backfill_temporal_multimodal.py --limit 100`; add `--enqueue`
   to re-enqueue missing or pre-v2 durable `content_jobs` from their original
-  `storage_path`. Activation waits for the documented offline quality and
-  latency promotion gates. The V4 artifact preserves the prior V3 checkpoint
-  reference for a fast rollback.
+  `storage_path` (v3 rows already have the temporal fields and are left out).
+  `scripts/backfill_visual_retrieval.py` upgrades v2 rows to v3; it selects
+  only v2 rows that point at an artifact, so content still waiting for the
+  temporal backfill cannot fill its `--limit`. Activation
+  waits for the documented offline quality and latency promotion gates. The V4
+  artifact preserves the prior V3 checkpoint reference for a fast rollback.
 
 ## OCR deployment
 

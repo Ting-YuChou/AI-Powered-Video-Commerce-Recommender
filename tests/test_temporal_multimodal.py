@@ -432,3 +432,19 @@ def test_content_features_pack_to_bounded_v4_tensors():
     assert decoded["visual_embeddings"].shape == (16, 512)
     assert decoded["ocr_embeddings"].shape == (1, 384)
     assert decoded["asr_embeddings"].shape == (1, 384)
+
+
+def test_packing_refuses_a_serving_view():
+    # A serving view's empty frame and text lists do not mean the video had
+    # none; packing it would send the ranker an empty context.
+    from video_commerce.common.models import (
+        ContentFeatures,
+        ContentFeaturesServingViewError,
+    )
+
+    view = ContentFeatures(
+        content_id="v1", visual_embedding=[0.0] * 512, heavy_fields_externalized=True
+    )
+
+    with pytest.raises(ContentFeaturesServingViewError):
+        pack_content_features(view)

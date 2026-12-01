@@ -677,6 +677,12 @@ class ObservabilityManager:
             ["modality", "present"],
             registry=self.registry,
         )
+        self.ranking_trimodal_context_skipped_total = Counter(
+            "video_commerce_ranking_trimodal_context_skipped_total",
+            "Ranking requests sent without the temporal multimodal context",
+            ["reason"],
+            registry=self.registry,
+        )
         self.ranking_trimodal_gate = Histogram(
             "video_commerce_ranking_trimodal_gate",
             "Candidate modality gate values",
@@ -1473,6 +1479,9 @@ class ObservabilityManager:
 
     def record_trimodal_payload_bytes(self, byte_count: int) -> None:
         self.ranking_trimodal_packed_payload_bytes.observe(max(0, int(byte_count)))
+
+    def record_trimodal_context_skipped(self, reason: str) -> None:
+        self.ranking_trimodal_context_skipped_total.labels(reason=str(reason)).inc()
 
     def record_trimodal_presence(self, modality: str, present: bool) -> None:
         self.ranking_trimodal_presence_total.labels(

@@ -4235,9 +4235,22 @@ class SystemStore:
         self,
         *,
         limit: int = 100,
-        expected_schema_version: str = "temporal_multimodal_v2",
+        current_schema_versions: Sequence[str] = (
+            "temporal_multimodal_v2",
+            "temporal_multimodal_v3",
+        ),
     ) -> List[Dict[str, Any]]:
-        """Return completed durable uploads not yet backfilled to the new schema."""
+        """Completed durable uploads whose features are missing or outdated.
+
+        ``current_schema_versions`` are the content schemas that need no
+        backfill. A newer schema includes the older one's fields (v3 adds the
+        retrieval embedding to v2), so a backfill for v2 lists both.
+        """
+        if isinstance(current_schema_versions, str):
+            current_schema_versions = (current_schema_versions,)
+        versions = sorted({str(version) for version in current_schema_versions})
+        if not versions:
+            raise ValueError("current_schema_versions must not be empty")
         if not self.enabled:
             return []
         statement = (
@@ -4251,8 +4264,7 @@ class SystemStore:
                 ContentJob.storage_path.is_not(None),
                 or_(
                     ContentFeatureArtifact.content_id.is_(None),
-                    ContentFeatureArtifact.schema_version
-                    != str(expected_schema_version),
+                    ContentFeatureArtifact.schema_version.not_in(versions),
                 ),
             )
             .order_by(ContentJob.created_at, ContentJob.content_id)
@@ -4270,6 +4282,49 @@ class SystemStore:
                 "priority": row.priority,
             }
             for row in rows
+        ]
+
+    async def list_content_jobs_with_feature_artifact_schema(
+        self,
+        schema_versions: Sequence[str],
+        *,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Completed content whose features have one of ``schema_versions``
+        and point at an immutable artifact: what an upgrade backfill can read.
+
+        Rows it could not upgrade (no artifact row, no artifact reference) are
+        left out, so they cannot fill every ``limit`` and stall the backfill.
+        """
+        if isinstance(schema_versions, str):
+            schema_versions = (schema_versions,)
+        versions = sorted({str(version) for version in schema_versions})
+        if not versions:
+            raise ValueError("schema_versions must not be empty")
+        if not self.enabled:
+            return []
+        artifact_sha256 = ContentFeatureArtifact.features["artifact_sha256"].as_string()
+        statement = (
+            select(ContentJob.content_id, ContentFeatureArtifact.schema_version)
+            .join(
+                ContentFeatureArtifact,
+                ContentFeatureArtifact.content_id == ContentJob.content_id,
+            )
+            .where(
+                ContentJob.status == "completed",
+                ContentFeatureArtifact.schema_version.in_(versions),
+                artifact_sha256.is_not(None),
+                artifact_sha256 != "",
+            )
+            .order_by(ContentJob.created_at, ContentJob.content_id)
+            .limit(max(1, int(limit)))
+        )
+        async with self.session_factory() as session:
+            rows = (await session.execute(statement)).all()
+        self._update_pool_metrics()
+        return [
+            {"content_id": content_id, "schema_version": schema_version}
+            for content_id, schema_version in rows
         ]
 
     async def update_content_job_status(

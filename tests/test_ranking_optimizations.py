@@ -3396,6 +3396,91 @@ async def test_recommendation_local_ranking_path_passes_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("serving_view", [False, True])
+async def test_trimodal_ranking_skips_the_context_of_a_serving_view(
+    monkeypatch, serving_view
+):
+    # A serving view keeps its frame and text embeddings in the artifact. The
+    # request is ranked without the multimodal context instead of failing.
+    class CapturingRankingBatcher:
+        context = None
+
+        async def rank_candidates(
+            self,
+            candidates,
+            user_features,
+            context,
+            k,
+            product_metadata_map=None,
+            include_profile=False,
+            deadline_unix_seconds=None,
+        ):
+            self.context = context
+            return [_recommendation(candidates[0].product_id, 1.0)], {"path": "fake"}
+
+    class Observability:
+        def __init__(self):
+            self.skipped = []
+            self.payload_bytes = []
+
+        def record_trimodal_context_skipped(self, reason):
+            self.skipped.append(reason)
+
+        def record_trimodal_payload_bytes(self, byte_count):
+            self.payload_bytes.append(byte_count)
+
+    ranking_batcher = CapturingRankingBatcher()
+    observability = Observability()
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            ranking_config=SimpleNamespace(trimodal_enabled=True),
+            service_topology_config=SimpleNamespace(
+                ranking_coordinator_request_timeout_seconds=1.0
+            ),
+        ),
+        observability=observability,
+    )
+    monkeypatch.setattr(
+        recommendation_api_module.app.state, "runtime", runtime, raising=False
+    )
+    monkeypatch.setattr(recommendation_api_module, "ranking_batcher", ranking_batcher)
+    monkeypatch.setattr(
+        recommendation_api_module, "ranking_coordinator_client_pool", None
+    )
+    monkeypatch.setattr(recommendation_api_module, "ranking_client_pool", None)
+    content = ContentFeatures(
+        content_id="video-1",
+        visual_embedding=[0.0] * 512,
+        frame_embeddings=[] if serving_view else [[0.5] * 512],
+        frame_timestamps_seconds=[] if serving_view else [1.0],
+        heavy_fields_externalized=serving_view,
+    )
+
+    recommendations, _ = await recommendation_api_module._rank_candidates_for_request(
+        candidates=[
+            CandidateProduct(product_id="p1", combined_score=1.0, source="test")
+        ],
+        user_features=UserFeatures(user_id="u1"),
+        context={"surface": "feed"},
+        product_metadata_map={},
+        k=1,
+        http_request=SimpleNamespace(state=SimpleNamespace(request_id="req-1")),
+        content_features=content,
+    )
+
+    assert [item.product_id for item in recommendations] == ["p1"]
+    assert ranking_batcher.context["surface"] == "feed"
+    if serving_view:
+        assert "temporal_multimodal" not in ranking_batcher.context
+        assert observability.skipped == ["serving_view"]
+        assert observability.payload_bytes == []
+    else:
+        assert ranking_batcher.context["temporal_multimodal"]["visual"]["rows"] == 1
+        assert observability.skipped == []
+        assert len(observability.payload_bytes) == 1
+
+
+@pytest.mark.asyncio
 async def test_missing_content_features_skips_candidate_and_recommendation_cache_writes(
     monkeypatch,
 ):
