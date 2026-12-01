@@ -118,6 +118,7 @@ def test_prometheus_rules_cover_service_worker_kafka_db_and_redis():
         "CatalogOutboxTerminal",
         "ContentProcessingRedrivesExhausted",
         "ContentZeroNormEmbeddings",
+        "ContentHighPriorityQueueStale",
         "PitRunWaitingForMaterializer",
         "KnownUserFeaturesMissing",
     ):

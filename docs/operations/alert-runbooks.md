@@ -510,6 +510,54 @@ docker compose exec alertmanager amtool silence add alertname=<AlertName> \
 - **Remediation:** restore the publisher or broker
   ([Event And Artifact Reliability](event-and-artifact-reliability.md)).
 
+## ContentHighPriorityQueueStale
+
+- **Symptom:** the oldest `queued` high-priority content job has waited more
+  than 5 minutes for a worker
+  (`video_commerce_content_oldest_queued_seconds{priority="high"}`, reported
+  by `content-task-publisher` from Postgres).
+- **Impact:** `high` uploads (admin bearer tokens, API-key callers) are
+  published to Kafka but not processed yet.
+- **First checks:**
+  - Content worker heartbeats, replica count, and logs.
+  - With priority lanes on, the workers log `priority_lane_topics_missing`
+    if `video-processing-tasks-high` does not exist.
+  - Each `high` partition belongs to one worker of the consumer group
+    `<KAFKA_CONSUMER_GROUP_ID>-video-processor`, and a task waits for that
+    worker even while others are idle. `kafka-consumer-groups --describe
+    --group <KAFKA_CONSUMER_GROUP_ID>-video-processor` shows each partition's
+    owner and lag. A lane missing from the output, or listed without a
+    consumer, is not being consumed.
+  - Without lanes, `high` tasks wait behind every earlier task on
+    `video-processing-tasks`.
+  - `video_commerce_content_queue_wait_seconds` by priority. A worker
+    finishes its current task before it takes the next one, so the worker
+    that owns a `high` task's partition delays it while busy with a long
+    video.
+  - The jobs counted, oldest first (a job whose run already completed is not
+    counted):
+
+    ```sql
+    SELECT j.content_id, j.updated_at
+    FROM content_jobs j
+    WHERE j.status = 'queued' AND j.priority = 'high'
+      AND NOT EXISTS (
+        SELECT 1 FROM content_processing_runs r
+        WHERE r.content_id = j.content_id
+          AND r.task_event_id = j.task_event_id
+          AND r.status = 'completed')
+    ORDER BY j.updated_at
+    LIMIT 20;
+    ```
+- **Remediation:** add content workers, so each owns fewer partitions (past
+  one worker per partition, 36 with lanes on and 12 without, the extra ones
+  get none), or turn priority lanes on
+  ([Priority lanes](event-and-artifact-reliability.md#priority-lanes-migration-015)).
+  If the job's Kafka task is gone (a lane no worker consumed until retention
+  removed it, a deleted topic), republish it: set its `content_task_outbox`
+  row's `published_at` to NULL and `next_attempt_at` to `now()`, and the job's
+  status to `pending_publish`. The publisher sends the same event again.
+
 ## ContentUploadObjectMissing
 
 - **Symptom:** a durable content job referenced a missing object and was

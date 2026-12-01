@@ -468,3 +468,45 @@ async def test_failed_renewal_task_does_not_mask_processing_outcome(
 
     assert worker.feature_store.statuses[-1] == "completed"
     assert kafka.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [1, 2])
+async def test_queue_wait_is_recorded_only_when_a_task_first_starts(
+    monkeypatch, tmp_path, attempts
+):
+    import time
+
+    upload = tmp_path / "upload.mp4"
+    upload.write_bytes(b"video")
+
+    class AcquiringStore:
+        async def claim_content_processing_run(self, **_kwargs):
+            return {"outcome": "acquired", "attempts": attempts}
+
+        async def assert_content_processing_lease(self, **_kwargs):
+            return True
+
+        async def complete_content_processing_run(self, **_kwargs):
+            return True
+
+    worker, _ = _worker(
+        monkeypatch, processor=Processor(), system_store=AcquiringStore()
+    )
+
+    async def no_renewal(**_kwargs):
+        return None
+
+    monkeypatch.setattr(worker, "_renew_processing_lease", no_renewal)
+    task = _task(upload, priority="high", occurred_at=time.time() - 60.0)
+
+    await worker._handle_video_task("video-processing-tasks", "c", task, None)
+
+    waits = worker.observability.named("record_content_queue_wait")
+    if attempts == 1:
+        [(priority, seconds)] = waits
+        assert priority == "high"
+        assert 60.0 <= seconds < 120.0
+    else:
+        # A retry or redrive: the wait was already recorded by the first start.
+        assert waits == []

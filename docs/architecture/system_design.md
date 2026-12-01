@@ -564,7 +564,7 @@ Redis stores:
 Kafka stores the event stream:
 
 - `user-interactions`
-- `video-processing-tasks`
+- `video-processing-tasks` (with priority lanes also `-high` and `-low`)
 - `recommendation-events`
 - `feature-updates`
 
@@ -588,7 +588,7 @@ Redis 儲存：
 Kafka 保存事件流：
 
 - `user-interactions`
-- `video-processing-tasks`
+- `video-processing-tasks`（開啟 priority lanes 時另有 `-high` 與 `-low`）
 - `recommendation-events`
 - `feature-updates`
 

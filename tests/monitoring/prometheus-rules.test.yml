@@ -94,6 +94,41 @@ tests:
               description: "Durable uploads are waiting for Kafka publication; inspect the publisher and broker."
               runbook_url: "https://github.com/Ting-YuChou/AI-Powered-Video-Commerce-Recommender/blob/main/docs/operations/alert-runbooks.md#contenttaskoutboxbacklog"
 
+  # Two publisher replicas report the same queue; only the high lane counts.
+  - interval: 1m
+    input_series:
+      - series: 'video_commerce_content_oldest_queued_seconds{job="content-task-publisher",instance="publisher-a",priority="high"}'
+        values: '360+60x12'
+      - series: 'video_commerce_content_oldest_queued_seconds{job="content-task-publisher",instance="publisher-b",priority="high"}'
+        values: '360+60x12'
+      - series: 'video_commerce_content_oldest_queued_seconds{job="content-task-publisher",instance="publisher-a",priority="normal"}'
+        values: '3600x12'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ContentHighPriorityQueueStale
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ContentHighPriorityQueueStale
+        exp_alerts:
+          - exp_labels:
+              job: content-task-publisher
+              severity: warning
+            exp_annotations:
+              summary: "A high-priority content task has waited over 5 minutes for a worker"
+              description: "High-priority uploads are queued in Kafka but no content worker has started them; check worker capacity, lane consumption, and long-running tasks."
+              runbook_url: "https://github.com/Ting-YuChou/AI-Powered-Video-Commerce-Recommender/blob/main/docs/operations/alert-runbooks.md#contenthighpriorityqueuestale"
+
+  - interval: 1m
+    input_series:
+      - series: 'video_commerce_content_oldest_queued_seconds{job="content-task-publisher",priority="high"}'
+        values: '0x5 200x10'
+      - series: 'video_commerce_content_oldest_queued_seconds{job="content-task-publisher",priority="low"}'
+        values: '7200x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ContentHighPriorityQueueStale
+        exp_alerts: []
+
   - interval: 1m
     input_series:
       - series: 'content_task_publish_retries_total{job="content-task-publisher",reason="missing_object"}'

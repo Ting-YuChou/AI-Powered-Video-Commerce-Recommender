@@ -11,6 +11,7 @@ Required external dependencies:
 
 Required Kafka topics:
   user-interactions, video-processing-tasks, recommendation-events, feature-updates, dead-letter-events
+  (with priority lanes also video-processing-tasks-high and video-processing-tasks-low)
 
 Example install:
   helm upgrade --install {{ .Release.Name }} ./charts/video-commerce \

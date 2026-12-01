@@ -239,6 +239,115 @@ reports `direct_upload_enabled`:
 - The bucket needs a CORS rule for the frontend's origin
   ([CORS](object-storage-and-auth.md#cors)).
 
+### Priority lanes (migration 015)
+
+Uploads carry a priority: `high`, `normal` or `low` (bearer callers without
+the admin scope get `high` lowered to `normal`, see
+[object-storage-and-auth.md](object-storage-and-auth.md)). With
+`KAFKA_VIDEO_PRIORITY_LANES_ENABLED=true` (off by default) the priority
+decides which task a content worker takes next:
+
+- **Topics.** Tasks go to `video-processing-tasks-high`,
+  `video-processing-tasks` (normal) or `video-processing-tasks-low`
+  (`KAFKA_VIDEO_PROCESSING_HIGH_TOPIC`, `KAFKA_VIDEO_PROCESSING_TOPIC`,
+  `KAFKA_VIDEO_PROCESSING_LOW_TOPIC`), 12 partitions each in Compose and Helm.
+  The gateway's inline publish, the content-task-publisher and the reaper's
+  redrives all pick the topic from the task's `priority`, so a redriven task
+  stays in its lane; any other value goes to normal. On managed Kafka, create
+  the two new topics and grant the gateway and content-task-publisher write
+  access and the content worker group read access before turning this on.
+- **Workers.** Content workers subscribe to all three lanes in their existing
+  consumer group (`<KAFKA_CONSUMER_GROUP_ID>-video-processor`) and take the
+  next task from the highest lane that has one fetched.
+  - Each partition belongs to one worker, so a `high` task waits for the
+    worker that owns its partition, even while other workers are idle. That
+    worker first finishes the task it is on (tasks are not interrupted) and,
+    if lower lanes have reached the starvation limit, one waiting task from
+    each of them.
+  - After `KAFKA_PRIORITY_STARVATION_LIMIT` (8) tasks from higher lanes, a
+    worker takes one waiting task from a lower lane, so `low` tasks keep
+    moving under a steady stream of `high` ones.
+  - Fetched tasks wait in the consumer's per-partition buffer (up to 1 MiB per
+    partition) until they are taken. When a worker takes the last fetched task
+    of a partition, it fetches the partition again right away; before it takes
+    a task from a lower lane, it waits up to 0.7 s for that fetch, and for the
+    rest of a partition whose last fetch stopped at the 1 MiB limit. Tasks that
+    arrive while a task runs are seen when the worker picks the next one.
+  - Workers match the lane topics by pattern, so a missing lane does not stop
+    the others. A worker logs `priority_lane_topics_missing` at startup and
+    consumes the lane within a minute of its creation (its next metadata
+    refresh). Until then, tasks for that lane cannot be published and stay in
+    the outbox.
+- **Outbox.** `migrations/postgres/015_content_priority_lanes.sql` adds
+  `content_task_outbox.priority_rank` (0 high, 1 normal, 2 low) and an index.
+  With or without the flag, the publisher claims rows by rank, then age, so a
+  backlog of unpublished tasks (after a Kafka outage, say) publishes `high`
+  first. Apply it before deploying the gateway or content-task-publisher,
+  whether or not the flag is on: the outbox model maps the column. It is
+  additive and ranks the tasks already waiting to be published. Run it with
+  psql in autocommit mode: its index uses `CREATE INDEX CONCURRENTLY`. With
+  `DATABASE_AUTO_CREATE_SCHEMA=true` (the Compose and Helm default), startup
+  adds a missing column and index itself. It does not rank tasks already
+  waiting (they claim as `normal`), and it builds the index in one
+  transaction, which blocks uploads on a large outbox until it finishes. In
+  production, apply the migration first and turn schema creation off
+  ([Startup DDL lock](postgres-connection-budget.md#startup-ddl-lock)).
+- **Queued status.** A job becomes `queued` only from `pending_publish`. A
+  publish acknowledged before it is marked can already be claimed by a worker
+  (or, after a lost mark, re-published once the job finished); marking it no
+  longer moves such a job back to `queued`. A job left `queued` after its run
+  completed (by that mark before this fix, or a hand republish) is not counted
+  as waiting, and the next delivery of its task marks it `completed`.
+- **Re-runs.** `scripts/backfill_temporal_multimodal.py --enqueue` publishes
+  at `low`, so workers take live uploads first. A re-run a worker is already
+  processing still delays the next task, and past the starvation limit a
+  worker takes one re-run.
+- **Metrics.** These work with the lanes off too.
+  - `video_commerce_content_queue_wait_seconds{priority}` (content worker):
+    time from staging a task to a worker first starting it.
+  - `video_commerce_content_oldest_queued_seconds{priority}`
+    (content-task-publisher, from Postgres every 15 s): how long the oldest
+    `queued` job has waited for a worker. `ContentHighPriorityQueueStale`
+    fires when it stays above 5 minutes for `high`.
+  - Kafka consumer-group lag is not used: one long task keeps its partition's
+    lag up even when nothing waits behind it.
+
+Rollout:
+
+1. Create `video-processing-tasks-high` and `video-processing-tasks-low`
+   (Compose `kafka-init` and the Helm topic init job do).
+2. Apply migration 015.
+3. Set `KAFKA_VIDEO_PRIORITY_LANES_ENABLED=true` on every service. Workers
+   consume the lanes whenever it or `KAFKA_VIDEO_PRIORITY_LANES_CONSUMER_ENABLED`
+   is on, so you can also turn the consumer flag on first and the producer flag
+   later. During a rolling update, workers that are not updated yet keep
+   consuming `video-processing-tasks` only; the group has no committed offsets
+   on the new lanes, so updated workers read them from the beginning and no
+   task is skipped.
+
+Rollback: set `KAFKA_VIDEO_PRIORITY_LANES_ENABLED=false` and
+`KAFKA_VIDEO_PRIORITY_LANES_CONSUMER_ENABLED=true`, wait until the worker group
+has no lag on the high and low lanes, then turn the consumer flag off. Turning
+both off at once strands the tasks still in the lanes; their jobs stay
+`queued` ([runbook](alert-runbooks.md#contenthighpriorityqueuestale)).
+
+A dead-lettered task records its lane as `source_topic`, and
+`scripts/replay_kafka_dlq.py` writes it back to that topic; pass
+`--allowed-source-topic` once per lane.
+
+`scripts/priority_lanes_smoke.py` checks against a real broker that a worker
+starts with a lane missing and consumes it once created, the routing, that a
+`high` task overtakes a `low` backlog, and the starvation limit. It creates
+its own three topics and consumer groups and deletes them afterwards, so it
+needs only Kafka and does not touch the configured lanes:
+
+```bash
+docker compose -p vc-lanes-smoke --profile test up -d --wait zookeeper kafka
+docker compose -p vc-lanes-smoke --profile test run --rm --no-deps \
+  backend-tests python scripts/priority_lanes_smoke.py
+docker compose -p vc-lanes-smoke down -v
+```
+
 `video-processing-tasks` defaults to 12 partitions in Compose and Helm so up to
 12 content workers can consume in parallel. The Compose `kafka-init` service and
 the Helm topic init job (`alterPartitions: true`) also run `kafka-topics --alter`

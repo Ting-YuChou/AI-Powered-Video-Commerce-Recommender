@@ -17,13 +17,17 @@ import json
 import asyncio
 import logging
 import random
-from typing import Dict, Any, Optional, Callable, List
+import re
+from typing import Dict, Any, Optional, Callable, List, Sequence
 from datetime import datetime
 import time
 import uuid
 
 from aiokafka import AIOKafkaProducer, AIOKafkaConsumer
 from aiokafka.errors import (
+    CommitFailedError,
+    ConsumerStoppedError,
+    IllegalStateError,
     KafkaConnectionError,
     KafkaError,
     KafkaTimeoutError,
@@ -521,6 +525,24 @@ class KafkaConsumerClient:
         self._handlers[topic] = handler
         logger.info(f"Registered handler for topic: {topic}")
 
+    def _consumer_options(self) -> Dict[str, Any]:
+        return {
+            "bootstrap_servers": self.config.bootstrap_servers,
+            "group_id": self.group_id,
+            "auto_offset_reset": self.config.consumer_auto_offset_reset,
+            "enable_auto_commit": self.config.consumer_enable_auto_commit,
+            "auto_commit_interval_ms": self.config.consumer_auto_commit_interval_ms,
+            "max_poll_records": self.config.consumer_max_poll_records,
+            "max_poll_interval_ms": self.config.consumer_max_poll_interval_ms,
+            "session_timeout_ms": self.config.session_timeout_ms,
+            "request_timeout_ms": self.config.request_timeout_ms,
+            "key_deserializer": lambda k: k.decode("utf-8") if k else None,
+            "value_deserializer": lambda v: json.loads(v.decode("utf-8")),
+        }
+
+    def _create_consumer(self, topics: List[str]) -> AIOKafkaConsumer:
+        return AIOKafkaConsumer(*topics, **self._consumer_options())
+
     async def start(self, topics: List[str]):
         """Start the Kafka consumer and subscribe to topics."""
         if not self.config.enable:
@@ -532,20 +554,7 @@ class KafkaConsumerClient:
                 return
 
             try:
-                self.consumer = AIOKafkaConsumer(
-                    *topics,
-                    bootstrap_servers=self.config.bootstrap_servers,
-                    group_id=self.group_id,
-                    auto_offset_reset=self.config.consumer_auto_offset_reset,
-                    enable_auto_commit=self.config.consumer_enable_auto_commit,
-                    auto_commit_interval_ms=self.config.consumer_auto_commit_interval_ms,
-                    max_poll_records=self.config.consumer_max_poll_records,
-                    max_poll_interval_ms=self.config.consumer_max_poll_interval_ms,
-                    session_timeout_ms=self.config.session_timeout_ms,
-                    request_timeout_ms=self.config.request_timeout_ms,
-                    key_deserializer=lambda k: k.decode("utf-8") if k else None,
-                    value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-                )
+                self.consumer = self._create_consumer(topics)
 
                 await self.consumer.start()
                 if self.config.dead_letter_enable:
@@ -614,14 +623,7 @@ class KafkaConsumerClient:
                 if not self.is_running:
                     break
 
-                handled = await self._process_message_with_retries(message)
-                if not handled:
-                    raise RuntimeError(
-                        f"Message processing failed without DLQ commit: "
-                        f"{message.topic}[{message.partition}]@{message.offset}"
-                    )
-                if not self.config.consumer_enable_auto_commit:
-                    await self._commit_message(message)
+                await self._handle_and_commit(message)
 
         except asyncio.CancelledError:
             logger.info("Consumer loop cancelled")
@@ -629,6 +631,17 @@ class KafkaConsumerClient:
             logger.error(f"Error in consumer loop: {e}")
         finally:
             self.is_running = False
+
+    async def _handle_and_commit(self, message) -> None:
+        """Handle one message (retries, then DLQ) and commit its offset."""
+        handled = await self._process_message_with_retries(message)
+        if not handled:
+            raise RuntimeError(
+                f"Message processing failed without DLQ commit: "
+                f"{message.topic}[{message.partition}]@{message.offset}"
+            )
+        if not self.config.consumer_enable_auto_commit:
+            await self._commit_message(message)
 
     async def _process_message_with_retries(self, message) -> bool:
         max_attempts = max(1, int(self.config.consumer_handler_retries))
@@ -750,7 +763,23 @@ class KafkaConsumerClient:
         if not self.consumer:
             return
         topic_partition = TopicPartition(message.topic, message.partition)
-        await self.consumer.commit({topic_partition: message.offset + 1})
+        try:
+            await self.consumer.commit({topic_partition: message.offset + 1})
+        except (CommitFailedError, IllegalStateError) as exc:
+            # The partition moved to another consumer (a rebalance) while the
+            # message was handled. Its new owner reads the message again from
+            # the last committed offset, as it would after a restart, so keep
+            # consuming instead of ending the loop (and the process).
+            logger.warning(
+                "kafka_commit_skipped_after_rebalance",
+                extra={
+                    "topic": message.topic,
+                    "partition": message.partition,
+                    "offset": message.offset,
+                    "group_id": self.group_id,
+                    "error": str(exc),
+                },
+            )
 
     async def _publish_dead_letter(self, message, exc: Exception) -> bool:
         if not self.dlq_producer:
@@ -842,6 +871,306 @@ class KafkaConsumerClient:
             "topics": list(self._handlers.keys()),
             "enabled": self.config.enable,
         }
+
+
+# How long a lane consumer waits for a record when no lane has one fetched.
+PRIORITY_LANE_IDLE_POLL_MS = 1000
+# The broker holds a fetch this long when it has nothing new (aiokafka's
+# fetch_max_wait_ms). A partition fetched again after its batch ran out may
+# have to wait for such a fetch first.
+PRIORITY_LANE_FETCH_MAX_WAIT_MS = 500
+# So records for it can take this long to arrive (the fetch wait plus a round
+# trip); a lower lane waits that long for them.
+PRIORITY_LANE_REFETCH_WAIT_MS = PRIORITY_LANE_FETCH_MAX_WAIT_MS + 200
+# Lanes are matched against cluster metadata; one created after the worker
+# started is picked up on the next metadata refresh.
+PRIORITY_LANE_METADATA_MAX_AGE_MS = 60000
+
+
+def _first_record(records: Dict[Any, List[Any]]):
+    for batch in records.values():
+        if batch:
+            return batch[0]
+    return None
+
+
+class PriorityLaneConsumer(KafkaConsumerClient):
+    """Consume several topics as priority lanes, highest lane first.
+
+    One consumer group subscribes to every lane. Each step takes one record
+    from the highest lane with a fetched record, so a high-priority task waits
+    for the task the worker is already processing (there is no preemption).
+    Lower lanes cannot starve: once ``starvation_limit`` records were taken
+    from higher lanes, a lane that still has a record ready gets one.
+    Handling, retries, the DLQ, and commits are the base client's.
+
+    Fetched records stay in aiokafka's per-partition buffer (at most
+    ``max_partition_fetch_bytes`` each) until they are taken. A partition whose
+    fetched records ran out is fetched again; until those records can have
+    arrived (``refetch_wait_ms``) a lower lane waits for them.
+    """
+
+    def __init__(
+        self,
+        config: KafkaConfig,
+        lane_topics: Sequence[str],
+        group_id: Optional[str] = None,
+        observability=None,
+        *,
+        starvation_limit: int = 8,
+        idle_poll_ms: int = PRIORITY_LANE_IDLE_POLL_MS,
+        refetch_wait_ms: int = PRIORITY_LANE_REFETCH_WAIT_MS,
+        metadata_max_age_ms: int = PRIORITY_LANE_METADATA_MAX_AGE_MS,
+    ):
+        super().__init__(config, group_id=group_id, observability=observability)
+        topics = [str(topic) for topic in lane_topics]
+        if not topics or len(set(topics)) != len(topics):
+            raise ValueError("priority lanes need distinct topics")
+        self.lane_topics = tuple(topics)
+        self._lane_of_topic = {topic: lane for lane, topic in enumerate(topics)}
+        self.starvation_limit = max(1, int(starvation_limit))
+        self.idle_poll_ms = max(1, int(idle_poll_ms))
+        self.refetch_wait_ms = max(1, int(refetch_wait_ms))
+        self.metadata_max_age_ms = max(1000, int(metadata_max_age_ms))
+        # Records taken from higher lanes since each lane was last served or
+        # last found without a ready record.
+        self._waited = [0] * len(topics)
+        # Partitions being fetched again, and until when records may arrive.
+        self._refetch_until: Dict[TopicPartition, float] = {}
+        # The offset after the last record taken from each partition.
+        self._taken_to: Dict[TopicPartition, int] = {}
+
+    def _create_consumer(self, topics: List[str]) -> AIOKafkaConsumer:
+        # A pattern matches only topics that exist. Subscribing to the names
+        # would make start() wait for a missing lane and then fail (aiokafka
+        # raises UnknownTopicOrPartitionError), stopping the normal lane too,
+        # and could make a broker auto-create the lane with default partitions.
+        options = self._consumer_options()
+        options["fetch_max_wait_ms"] = PRIORITY_LANE_FETCH_MAX_WAIT_MS
+        options["metadata_max_age_ms"] = self.metadata_max_age_ms
+        consumer = AIOKafkaConsumer(**options)
+        consumer.subscribe(
+            pattern="^(?:" + "|".join(re.escape(topic) for topic in topics) + ")$"
+        )
+        return consumer
+
+    async def start(self, topics: Optional[List[str]] = None):
+        """Subscribe to the lanes that exist; log the ones that do not."""
+        if topics is not None and list(topics) != list(self.lane_topics):
+            raise ValueError("a priority lane consumer subscribes to its lanes")
+        await super().start(list(self.lane_topics))
+        await self._log_missing_lanes()
+
+    async def _log_missing_lanes(self) -> None:
+        if self.consumer is None:
+            return
+        try:
+            existing = await self.consumer.topics()
+        except Exception as exc:
+            logger.warning(f"Could not list Kafka topics to check lanes: {exc}")
+            return
+        missing = [topic for topic in self.lane_topics if topic not in existing]
+        if missing:
+            # Consumed once created (next metadata refresh); until then tasks
+            # for it cannot be published.
+            logger.error(
+                "priority_lane_topics_missing",
+                extra={"missing_topics": missing, "group_id": self.group_id},
+            )
+
+    async def consume(self):
+        """Take records lane by lane until stopped."""
+        if not self.config.enable or not self.is_connected:
+            logger.warning("Kafka consumer not ready, cannot consume")
+            return
+
+        self.is_running = True
+        logger.info(
+            "Starting priority lane consumption",
+            extra={"lanes": list(self.lane_topics)},
+        )
+        try:
+            while self.is_running:
+                message = await self._next_message()
+                if message is not None:
+                    await self._handle_and_commit(message)
+        except (asyncio.CancelledError, ConsumerStoppedError):
+            logger.info("Priority lane consumer loop stopped")
+        except Exception as e:
+            logger.error(f"Error in priority lane consumer loop: {e}")
+        finally:
+            self.is_running = False
+
+    async def _next_message(self):
+        """One record from the highest lane that has one, or None after a wait."""
+        consumer = self.consumer
+        if consumer is None:
+            return None
+        assigned = consumer.assignment()
+        self._forget_revoked(assigned)
+        lanes = self._partitions_by_lane(assigned)
+        # A lane that waited for starvation_limit records gets one it has
+        # ready; it does not wait for records still being fetched.
+        for lane in self._starving_lanes():
+            message = await self._take_ready(consumer, lanes[lane])
+            if message is not None:
+                self._served(lane)
+                return message
+            self._waited[lane] = 0
+        last = len(lanes) - 1
+        for lane, partitions in enumerate(lanes):
+            message = await self._take_ready(consumer, partitions)
+            if message is None and lane < last:
+                message = await self._take_refetched(consumer, partitions)
+            if message is not None:
+                self._served(lane)
+                return message
+            self._waited[lane] = 0
+
+        message = _first_record(
+            await consumer.getmany(timeout_ms=self.idle_poll_ms, max_records=1)
+        )
+        if message is None:
+            return None
+        await self._took(consumer, message)
+        lane = self._lane_of_topic.get(message.topic, last)
+        # A higher-lane record that arrived with this one (or is still on its
+        # way) goes first; this one is put back and fetched again.
+        lanes = self._partitions_by_lane(consumer.assignment())
+        for higher in range(lane):
+            ready = await self._take_ready(consumer, lanes[higher])
+            if ready is None:
+                ready = await self._take_refetched(consumer, lanes[higher])
+            if ready is not None:
+                self._put_back(consumer, message)
+                self._served(higher)
+                return ready
+        self._served(lane)
+        return message
+
+    def _partitions_by_lane(self, assigned) -> List[List[TopicPartition]]:
+        lanes: List[List[TopicPartition]] = [[] for _ in self.lane_topics]
+        for tp in assigned:
+            lane = self._lane_of_topic.get(tp.topic)
+            if lane is not None:
+                lanes[lane].append(tp)
+        return lanes
+
+    def _forget_revoked(self, assigned) -> None:
+        # A partition assigned again later starts from its committed offset.
+        for state in (self._refetch_until, self._taken_to):
+            for tp in [tp for tp in state if tp not in assigned]:
+                del state[tp]
+
+    def _starving_lanes(self) -> List[int]:
+        return [
+            lane
+            for lane in range(len(self.lane_topics))
+            if self._waited[lane] >= self.starvation_limit
+        ]
+
+    async def _take_ready(self, consumer, partitions: List[TopicPartition]):
+        """A record already fetched for one of these partitions, if any."""
+        # getmany() without partitions means every partition, so a lane with
+        # no assigned partition is skipped instead.
+        if not partitions:
+            return None
+        message = _first_record(
+            await consumer.getmany(*partitions, timeout_ms=0, max_records=1)
+        )
+        if message is not None:
+            await self._took(consumer, message)
+        return message
+
+    async def _take_refetched(self, consumer, partitions: List[TopicPartition]):
+        """Wait for records of partitions being fetched again, if any.
+
+        A partition is being fetched again after this worker took its last
+        fetched record, or when its last fetch ended before the partition's
+        end (a batch is cut off at max_partition_fetch_bytes): records past
+        what was taken then exist. Once the wait finds nothing, the partition
+        counts as caught up.
+        """
+        now = time.monotonic()
+        for tp in partitions:
+            if self._refetch_until.get(tp, 0.0) > now:
+                continue
+            highwater = self._highwater(consumer, tp)
+            taken_to = self._taken_to.get(tp)
+            if highwater is not None and taken_to is not None and highwater > taken_to:
+                self._refetch_until[tp] = now + self.refetch_wait_ms / 1000.0
+        coming = [tp for tp in partitions if self._refetch_until.get(tp, 0.0) > now]
+        if not coming:
+            return None
+        deadline = max(self._refetch_until[tp] for tp in coming)
+        # Any partition of the lane may deliver meanwhile.
+        message = _first_record(
+            await consumer.getmany(
+                *partitions,
+                timeout_ms=max(1, int((deadline - now) * 1000)),
+                max_records=1,
+            )
+        )
+        if message is not None:
+            await self._took(consumer, message)
+            return message
+        for tp in coming:
+            self._refetch_until.pop(tp, None)
+            highwater = self._highwater(consumer, tp)
+            if highwater is not None:
+                self._taken_to[tp] = max(self._taken_to.get(tp, 0), highwater)
+        return None
+
+    async def _took(self, consumer, message) -> None:
+        """Bookkeeping for a taken record; refetch its partition if it ran out.
+
+        aiokafka notices that a partition's fetched batch is used up only on
+        the next read of that partition, and fetches it again only then, so
+        the lane would look empty when the next task is chosen even with
+        records on the broker. Reading the partition once more right away
+        starts that fetch while the task runs. The highwater (the log end when
+        the batch was fetched) tells whether this was the batch's last record.
+        """
+        tp = TopicPartition(message.topic, message.partition)
+        self._taken_to[tp] = message.offset + 1
+        self._refetch_until.pop(tp, None)
+        highwater = self._highwater(consumer, tp)
+        if highwater is None or message.offset + 1 < highwater:
+            return  # later records follow in this batch (or a cut-off one)
+        extra = _first_record(
+            await consumer.getmany(tp, timeout_ms=0, max_records=1)
+        )
+        if extra is not None:
+            # Not expected: the batch had more records after all. Keep it for
+            # the next choice.
+            self._put_back(consumer, extra)
+            return
+        self._refetch_until[tp] = time.monotonic() + self.refetch_wait_ms / 1000.0
+
+    @staticmethod
+    def _highwater(consumer, tp: TopicPartition) -> Optional[int]:
+        try:
+            return consumer.highwater(tp)
+        except (IllegalStateError, AssertionError, AttributeError):
+            return None  # revoked meanwhile
+
+    def _served(self, lane: int) -> None:
+        self._waited[lane] = 0
+        for lower in range(lane + 1, len(self._waited)):
+            self._waited[lower] += 1
+
+    def _put_back(self, consumer, message) -> None:
+        """Return a taken record: seek drops the batch and fetches it again."""
+        tp = TopicPartition(message.topic, message.partition)
+        try:
+            consumer.seek(tp, message.offset)
+        except (IllegalStateError, AssertionError):
+            # The partition was revoked meanwhile (aiokafka asserts when no
+            # assignment exists at all); its new owner reads the record from
+            # the committed offset.
+            return
+        self._taken_to[tp] = message.offset
+        self._refetch_until[tp] = time.monotonic() + self.refetch_wait_ms / 1000.0
 
 
 class KafkaManager:
@@ -1014,7 +1343,8 @@ class KafkaManager:
             content_id: Content identifier
             file_path: Path to the video file
             user_id: Optional user who uploaded the content
-            priority: Task priority (low, normal, high)
+            priority: Task priority (low, normal, high); picks the lane topic
+                when priority lanes are enabled
 
         Returns:
             True if sent successfully
@@ -1032,7 +1362,7 @@ class KafkaManager:
         )
 
         return await self.producer.send(
-            topic=self.config.video_processing_topic,
+            topic=self.config.video_processing_topic_for(priority),
             value=task,
             key=content_id,
             headers=_build_headers(request_id, task["event_id"]),
@@ -1041,13 +1371,17 @@ class KafkaManager:
     async def publish_video_processing_task_payload(
         self, event: Dict[str, Any]
     ) -> bool:
-        """Publish a previously persisted content task without regenerating identity."""
+        """Publish a previously persisted content task without regenerating identity.
+
+        With priority lanes the task's ``priority`` picks the topic, so a
+        republished (redriven) task stays in its lane.
+        """
         event_id = str(event.get("event_id") or "").strip()
         content_id = str(event.get("content_id") or "").strip()
         if not event_id or not content_id:
             raise ValueError("content task requires event_id and content_id")
         return await self.producer.send(
-            topic=self.config.video_processing_topic,
+            topic=self.config.video_processing_topic_for(event.get("priority")),
             value=dict(event),
             key=content_id,
             headers=_build_headers(event.get("request_id"), event_id),

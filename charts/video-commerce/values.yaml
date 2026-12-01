@@ -138,6 +138,14 @@ external:
     consumerHandlerRetryMaxBackoffMs: 10000
     deadLetterEnable: true
     deadLetterTopic: dead-letter-events
+    # Priority lanes: content tasks go to video-processing-tasks-high/-low by
+    # priority and content workers take higher lanes first. Create both topics
+    # (kafkaTopicInitJob) first. To roll back, turn videoPriorityLanesEnabled
+    # off and keep videoPriorityLanesConsumerEnabled on until the lanes drain.
+    # See docs/operations/event-and-artifact-reliability.md.
+    videoPriorityLanesEnabled: false
+    videoPriorityLanesConsumerEnabled: false
+    priorityStarvationLimit: 8
   database:
     enable: true
     # Per-process pool (every uvicorn worker owns one). Kept small so the
@@ -1204,6 +1212,16 @@ kafkaTopicInitJob:
     # existing topic (never shrinks it; a lower count is ignored). See
     # docs/operations/event-and-artifact-reliability.md before raising it.
     video-processing-tasks:
+      partitions: 12
+      replicationFactor: 3
+      alterPartitions: true
+    # Priority lanes (external.kafka.videoPriorityLanesEnabled). Each lane's
+    # partitions bound how many workers take its tasks at once.
+    video-processing-tasks-high:
+      partitions: 12
+      replicationFactor: 3
+      alterPartitions: true
+    video-processing-tasks-low:
       partitions: 12
       replicationFactor: 3
       alterPartitions: true

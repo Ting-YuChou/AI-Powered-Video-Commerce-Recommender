@@ -218,6 +218,8 @@ never change bucket configuration.
     requested priority, so keys first used before this rule existed, on an old
     gateway pod during a rollout, or by a caller whose scope has since changed
     still replay instead of returning `409`.
+  - Content workers take `high` tasks first only with priority lanes on
+    ([Priority lanes](event-and-artifact-reliability.md#priority-lanes-migration-015)).
 - Public IDs are validated: `user_id` allows only `A-Z a-z 0-9 . _ @ -` (no
   `:` or glob characters, since it is embedded in Redis key patterns), and
   product/content IDs additionally allow `: / +`. `context` objects are limited

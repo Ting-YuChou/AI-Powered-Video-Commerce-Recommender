@@ -30,7 +30,8 @@ async def run(*, limit: int, enqueue: bool) -> int:
                 file_path=job["storage_path"],
                 filename=job["filename"],
                 user_id=job["user_id"],
-                priority=job["priority"] or "normal",
+                # Re-runs go to the low lane so workers take live uploads first.
+                priority="low",
                 request_id=f"temporal-backfill:{job['content_id']}",
             )
             if not success:

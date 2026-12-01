@@ -153,6 +153,13 @@ class ContentTaskPublisher:
                 **(await self.system_store.get_content_task_outbox_stats())
             )
 
+    async def record_queue_stats(self) -> None:
+        """Oldest queued job per priority, for ContentHighPriorityQueueStale."""
+        if self.observability is not None:
+            self.observability.update_content_oldest_queued(
+                await self.system_store.get_content_oldest_queued_seconds()
+            )
+
     async def reconcile_and_record(self) -> None:
         counts = await self.reconcile_objects()
         if self.observability is not None:
@@ -186,6 +193,7 @@ class ContentTaskPublisher:
         """(stage, interval_seconds, action) run independently of publishing."""
         return [
             ("outbox_stats", OUTBOX_STATS_INTERVAL_SECONDS, self.record_outbox_stats),
+            ("queue_stats", QUEUE_STATS_INTERVAL_SECONDS, self.record_queue_stats),
             (
                 "reaper",
                 float(self.config.content_processing_reaper_interval_seconds),
@@ -202,6 +210,7 @@ class ContentTaskPublisher:
 
 
 OUTBOX_STATS_INTERVAL_SECONDS = 5.0
+QUEUE_STATS_INTERVAL_SECONDS = 15.0
 RECONCILE_INTERVAL_SECONDS = 300.0
 PRUNE_INTERVAL_SECONDS = 3600.0
 UPLOAD_EXPIRY_INTERVAL_SECONDS = 60.0

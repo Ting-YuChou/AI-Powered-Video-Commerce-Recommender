@@ -76,10 +76,14 @@ class _SmokeObservability:
     def record_content_processing_redrives(self, _outcome, _count=1):
         return None
 
+    def record_content_queue_wait(self, _priority, _seconds):
+        return None
+
 
 async def _collect_event_ids(config, expected: dict[str, int]) -> Counter:
+    # Every lane the workers consume, so it also works with priority lanes on.
     consumer = AIOKafkaConsumer(
-        config.kafka_config.video_processing_topic,
+        *config.kafka_config.video_processing_consumed_topics(),
         bootstrap_servers=config.kafka_config.bootstrap_servers,
         group_id=f"content-reliability-smoke-{uuid.uuid4()}",
         auto_offset_reset="earliest",
