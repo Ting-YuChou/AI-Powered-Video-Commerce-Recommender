@@ -1688,3 +1688,79 @@ def test_visual_backfill_selects_only_features_it_can_upgrade():
             await store.close()
 
     asyncio.run(exercise())
+
+
+def test_postgres_keeps_a_serving_view_of_features_with_a_v4_artifact():
+    store = _postgres_store()
+
+    def full(content_id, artifact_schema_version):
+        return {
+            "content_id": content_id,
+            "visual_embedding": [0.5],
+            "frame_embeddings": [[0.1, 0.2]],
+            "frame_timestamps_seconds": [0.0],
+            "ocr_tracks": [{"text": "SALE", "text_embedding": [0.3]}],
+            "audio_features": {
+                "has_audio": True,
+                "asr_segments": [{"text": "hi", "text_embedding": [0.4]}],
+            },
+            "artifact_uri": f"s3://bucket/{content_id}.npz",
+            "artifact_sha256": "a" * 64,
+            "artifact_schema_version": artifact_schema_version,
+            "artifact_created_at": 1.0,
+        }
+
+    async def exercise() -> None:
+        suffix = uuid.uuid4().hex[:12]
+        upserted = f"view-upsert-{suffix}"
+        completed = f"view-complete-{suffix}"
+        whole = f"view-whole-{suffix}"
+        await store.initialize()
+        try:
+            await store.upsert_content_feature_artifact(
+                upserted,
+                full(upserted, "content_feature_artifact_v4"),
+                schema_version="temporal_multimodal_v3",
+            )
+            await store.upsert_content_feature_artifact(
+                whole,
+                full(whole, "content_feature_artifact_v3"),
+                schema_version="temporal_multimodal_v3",
+            )
+            task = await _stage_published_task(store, completed)
+            claim = await store.claim_content_processing_run(
+                content_id=completed,
+                pipeline_version="pipeline-v1",
+                task_event_id=task.event_id,
+                worker_id="worker-1",
+                lease_seconds=60,
+            )
+            assert claim["outcome"] == "acquired"
+            assert await store.complete_content_processing_run(
+                content_id=completed,
+                pipeline_version="pipeline-v1",
+                worker_id="worker-1",
+                features=full(completed, "content_feature_artifact_v4"),
+                schema_version="temporal_multimodal_v3",
+                artifact_uri=f"s3://bucket/{completed}.npz",
+                artifact_sha256="a" * 64,
+            )
+
+            for content_id in (upserted, completed):
+                row = await store.get_content_feature_artifact(content_id)
+                assert row["heavy_fields_externalized"] is True
+                assert row["frame_embeddings"] == []
+                assert row["frame_timestamps_seconds"] == []
+                assert row["ocr_tracks"] == [{"text": "SALE"}]
+                assert row["audio_features"]["asr_segments"] == [{"text": "hi"}]
+                assert row["visual_embedding"] == [0.5]
+                assert row["artifact_sha256"] == "a" * 64
+            # A JSON artifact: the row keeps the full features.
+            assert (await store.get_content_feature_artifact(whole)) == full(
+                whole, "content_feature_artifact_v3"
+            )
+        finally:
+            await _cleanup_content(store, [upserted, completed, whole])
+            await store.close()
+
+    asyncio.run(exercise())

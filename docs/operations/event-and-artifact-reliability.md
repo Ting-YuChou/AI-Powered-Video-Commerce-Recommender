@@ -52,14 +52,16 @@ process, and IDs without an artifact are remembered for
 runs under `CACHE_HOT_PATH_READ_TIMEOUT_MS`; a slower read still finishes in the
 background, so only that one request is served without content features. Set
 `RECOMMENDATION_CONTENT_FEATURES_REHYDRATE_ENABLED=false` to go back to
-Redis-only reads. Watch
+Redis-only reads (with trimodal ranking on, serving views' multimodal contexts
+are still rebuilt from their artifacts; see below). Watch
 `video_commerce_content_feature_rehydrations_total{outcome}` (`rehydrated`,
 `not_found`, `negative_cached`, `invalid`, `error`, `shed`).
 
 ### Content feature artifacts
 
 Each processed video's features are published once to
-`<prefix>/content-features/<content_id>/<sha256>.json` and never rewritten. PIT
+`<prefix>/content-features/<content_id>/<sha256>.json` (`.npz` for v4) and
+never rewritten. PIT
 examples pin an artifact by URI, SHA-256, schema version, and creation time,
 so an artifact stays readable for as long as a dataset references it.
 
@@ -80,32 +82,87 @@ so an artifact stays readable for as long as a dataset references it.
   smaller: 129 KB against 592 KB of JSON for a video with 16 frames, 20 OCR
   tracks, and 30 ASR segments.
 
-Model-trainer (PIT staging and training) and the training, evaluation, and
-backfill scripts load artifacts, and they accept all three encodings. Nothing
-writes v4 yet. Before enabling a v4 writer, deploy this version to every
-service that reads content features: recommendation, content workers,
-model-trainer, and the scripts image. An older loader rejects a v4 reference
-as an incompatible schema.
+`MODEL_CONTENT_ARTIFACT_FORMAT` selects what content workers and the visual
+retrieval backfill publish: `json` (the default) or `npz` (v4). Model-trainer
+(PIT staging and training) and the training, evaluation, and backfill scripts
+load artifacts, and they accept all three encodings. A version without v4
+support rejects a v4 reference as an incompatible schema.
 
 `ContentFeatures.heavy_fields_externalized` marks a serving view: features
 without frame embeddings, frame timestamps, or OCR/ASR text embeddings, which
-remain in the artifact. Nothing creates a serving view yet. The following
-refuse one instead of reading its empty lists as "no frames or text":
+remain in the artifact. Content whose artifact is a v4 archive is stored as a
+serving view: `SystemStore` and `FeatureStore` project it on every write to
+Postgres `content_feature_artifacts` and Redis `cf:`. Content with a JSON
+artifact, or none, is stored whole. For the video above, the view is 28 KB of
+JSON instead of 594 KB, and 16 KB in Redis instead of 264 KB. Retrieval,
+candidate generation, PIT references, and release evaluation read only
+fields a view keeps. The following refuse a view instead of reading its empty
+lists as "no frames or text":
 - publishing it as an artifact, or persisting it to Postgres and Redis, with
   or without object storage;
 - the visual retrieval v3 upgrade and training;
 - trimodal ranking training.
 
-With `RANKING_TRIMODAL_ENABLED=true`, a request whose content features are a
-serving view is ranked without the multimodal context instead of failing, and
-counted in `video_commerce_ranking_trimodal_context_skipped_total{reason="serving_view"}`.
+Trimodal ranking (`RANKING_TRIMODAL_ENABLED=true`) needs the embeddings a
+view leaves out:
+- Content workers write their packed form, the ranking wire format (75 KB in
+  Redis for the video above), to `cfmm:<content_id>:<artifact_sha256>` along
+  with the features. Keyed by artifact, so a reprocessed video never pairs
+  with an old context. Entries expire after `CACHE_CONTENT_FEATURES_TTL` and
+  live in the cache Redis when one is configured.
+- The recommendation service reads it for a serving view. On a miss (expired,
+  evicted, written before trimodal ranking was on, or in an older wire
+  format) the content feature rehydrator rebuilds it from the artifact under
+  the hot-path timeout and keeps rebuilding past it for the next request. It
+  does so whenever trimodal ranking is on, also with
+  `RECOMMENDATION_CONTENT_FEATURES_REHYDRATE_ENABLED=false`. Decoding and
+  packing run in a thread, off the serving event loop. A failed rebuild is
+  not retried for `RECOMMENDATION_CONTENT_FEATURES_REHYDRATE_NEGATIVE_TTL_SECONDS`.
+  Rebuilds are counted in
+  `video_commerce_content_multimodal_context_rebuilds_total{outcome}`.
+- A cache read that times out or fails is not a miss, so it triggers no
+  rebuild: the request is ranked without the context.
+- A request without a context is ranked without it instead of failing, is
+  counted in `video_commerce_ranking_trimodal_context_skipped_total{reason}`
+  (`multimodal_context_missing` or `multimodal_context_read_failed`), and its
+  ranking is not written to the recommendation cache. Full features are
+  packed at request time as before.
+
+Without trimodal ranking nothing reads or writes `cfmm:`.
+
 Release quality evaluation accepts a serving view: modality presence reads the
 visual embedding, OCR tracks, extracted text, and transcript, which a view
 keeps.
 
 Pydantic drops unknown fields, so a service that predates the flag would take
-a serving view from Redis or Postgres for full features. This is the second
-reason every reader is deployed first.
+a serving view from Redis or Postgres for full features.
+
+#### Turning on v4 artifacts
+
+1. Deploy this version to every service that reads content features:
+   recommendation, content workers, model-trainer, and the scripts image.
+   With the default `json` nothing changes.
+2. Set `MODEL_CONTENT_ARTIFACT_FORMAT=npz` (Helm
+   `appConfig.contentArtifactFormat`, shared by all backend workloads) and
+   restart the content workers. It requires `OBJECT_STORAGE_BACKEND=s3`, and
+   every service refuses to start otherwise: the archive is the only full
+   copy of the embeddings, and a local file stays inside the container that
+   wrote it. New and reprocessed content gets a v4 artifact and is stored as
+   a serving view. Existing rows stay whole until they are reprocessed or
+   slimmed.
+3. When trimodal ranking is on, or before turning it on later, the
+   recommendation service needs read access to `<prefix>/content-features/`
+   in object storage. To fill `cfmm:` ahead of requests, run
+   `python scripts/rebuild_content_multimodal_cache.py --apply` (a dry run
+   without `--apply` loads and packs without writing). It scans the content
+   features in Redis and builds a context for each serving view without a
+   current one, so a rerun continues where an interrupted run stopped.
+   `--limit N` stops after N views; by default it does all of them.
+
+Once v4 artifacts exist, never roll back to a version without v4 support: it
+rejects v4 references and takes serving views for full features. Setting the
+format back to `json` is safe: new content is stored whole again and existing
+serving views keep working.
 
 Memory bounds for decoded features:
 - PIT training counts `FEATURE_LAKE_PIT_CONTENT_CACHE_BYTES` (512 MiB) against
@@ -116,15 +173,16 @@ Memory bounds for decoded features:
   budget to keep the old cache hit rate.
 - Each process caches content features in memory, least recently used
   dropped first, and reads a dropped entry from Redis again. The bound counts
-  entries, not bytes. Until serving views exist an entry holds the full
-  features, about 0.9 MB for the video above by the same estimate.
+  entries, not bytes. An entry holds what Redis holds: full features (about
+  0.9 MB for the video above by the same estimate) or a serving view (about
+  50 KB).
   - Content workers and backfills keep 256 entries. Before this, every
     feature a worker stored stayed in memory.
   - The recommendation service keeps
     `RECOMMENDATION_CONTENT_FEATURES_SNAPSHOT_MAX_ITEMS` entries, at least
     256: its snapshot fills the cache, and a smaller bound would drop part of
     every refresh. The default of 100000 allows roughly 90 GB of full
-    features; lower it to bound memory until serving views exist. 0 leaves
+    features; lower it to bound memory while most rows are whole. 0 leaves
     the cache unbounded only while the snapshot is enabled (it then loads all
     of Redis); with the snapshot disabled, 0 means 256 entries.
 - The content ids known to have features, which let the recommendation

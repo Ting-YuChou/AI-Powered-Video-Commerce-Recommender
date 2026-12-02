@@ -80,10 +80,14 @@ def _pack_temporal_records(
     }
 
 
+# The packed context's wire format, which ranking validates.
+MULTIMODAL_CONTEXT_SCHEMA_VERSION = "temporal_multimodal_v2"
+
+
 def pack_content_features(features: Any) -> dict[str, Any]:
     """Build the bounded ranking-v4 wire representation without transcript text."""
     require_full_content_features(features, "the ranking multimodal context")
-    context: dict[str, Any] = {"schema_version": "temporal_multimodal_v2"}
+    context: dict[str, Any] = {"schema_version": MULTIMODAL_CONTEXT_SCHEMA_VERSION}
     visual = _pack_temporal_records(
         [
             (embedding, timestamp, timestamp)

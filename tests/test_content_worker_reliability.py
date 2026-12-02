@@ -510,3 +510,212 @@ async def test_queue_wait_is_recorded_only_when_a_task_first_starts(
     else:
         # A retry or redrive: the wait was already recorded by the first start.
         assert waits == []
+
+
+# --- v4 artifacts and the cfmm context (MODEL_CONTENT_ARTIFACT_FORMAT=npz) ------
+
+
+def _float32_row(seed, width):
+    import numpy as np
+
+    return np.random.default_rng(seed).standard_normal(width).astype(np.float32).tolist()
+
+
+class RichProcessor:
+    async def process_video(self, _path, content_id):
+        return ContentFeatures(
+            content_id=content_id,
+            visual_embedding=_float32_row(1, 512),
+            frame_embeddings=[_float32_row(10 + index, 512) for index in range(2)],
+            frame_timestamps_seconds=[0.0, 1.5],
+            ocr_tracks=[
+                {
+                    "text": "SALE",
+                    "first_seen_seconds": 0.0,
+                    "last_seen_seconds": 1.0,
+                    "text_embedding": _float32_row(20, 384),
+                }
+            ],
+            modality_status={"clip": "completed"},
+        )
+
+
+class RecordingFeatureStore:
+    def __init__(self):
+        self.calls = []
+        self.contexts = {}
+
+    async def update_content_status(self, _content_id, status):
+        self.calls.append(("status", status))
+
+    async def store_content_features(self, content_id, features):
+        self.calls.append(("features", content_id))
+        self.features = features
+
+    async def store_content_multimodal_context(
+        self, content_id, artifact_sha256, context
+    ):
+        self.calls.append(("cfmm", content_id))
+        self.contexts[(content_id, artifact_sha256)] = context
+
+
+def _v4_worker(monkeypatch, tmp_path, *, system_store, trimodal):
+    worker, _ = _worker(
+        monkeypatch,
+        processor=RichProcessor(),
+        system_store=system_store,
+        object_storage=_local_storage(tmp_path),
+    )
+    worker.config.model_config.content_artifact_format = "npz"
+    worker.config.ranking_config = SimpleNamespace(trimodal_enabled=trimodal)
+    worker.feature_store = RecordingFeatureStore()
+
+    async def no_renewal(**_kwargs):
+        return None
+
+    monkeypatch.setattr(worker, "_renew_processing_lease", no_renewal)
+    return worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trimodal", [False, True])
+async def test_worker_publishes_v4_and_caches_the_context_before_the_view(
+    monkeypatch, tmp_path, trimodal
+):
+    from video_commerce.ml.temporal_multimodal import pack_content_features
+
+    upload = tmp_path / "upload.mp4"
+    upload.write_bytes(b"video")
+    completed = []
+
+    class Store:
+        async def claim_content_processing_run(self, **_kwargs):
+            return {"outcome": "acquired", "attempts": 2}
+
+        async def assert_content_processing_lease(self, **_kwargs):
+            return True
+
+        async def complete_content_processing_run(self, **kwargs):
+            completed.append(kwargs)
+            return True
+
+    worker = _v4_worker(monkeypatch, tmp_path, system_store=Store(), trimodal=trimodal)
+
+    await worker._handle_video_task("video-processing-tasks", "c", _task(upload), None)
+
+    [call] = completed
+    assert call["artifact_uri"].endswith(f"/{call['artifact_sha256']}.npz")
+    # The full features go to the store, which keeps their serving view.
+    durable = call["features"]
+    assert durable["artifact_schema_version"] == "content_feature_artifact_v4"
+    assert len(durable["frame_embeddings"]) == 2
+    feature_store = worker.feature_store
+    if trimodal:
+        # A request that finds the view finds its context too.
+        assert feature_store.calls == [
+            ("status", "processing"),
+            ("cfmm", "content-1"),
+            ("features", "content-1"),
+            ("status", "completed"),
+            ("status", "completed"),
+        ]
+        context = feature_store.contexts[("content-1", call["artifact_sha256"])]
+        assert context == pack_content_features(ContentFeatures.parse_obj(durable))
+        assert context["visual"]["rows"] == 2
+    else:
+        assert feature_store.contexts == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_repair_rebuilds_a_serving_views_context_from_its_artifact(
+    monkeypatch, tmp_path
+):
+    from video_commerce.common.models import content_serving_view
+    from video_commerce.ml.content_artifacts import publish_content_feature_artifact
+    from video_commerce.ml.temporal_multimodal import pack_content_features
+
+    upload = tmp_path / "upload.mp4"
+    upload.write_bytes(b"video")
+    full = await RichProcessor().process_video(None, "content-1")
+    published = await publish_content_feature_artifact(
+        _local_storage(tmp_path), full, artifact_format="npz"
+    )
+    view = content_serving_view(published)
+
+    class CompletedStore:
+        async def claim_content_processing_run(self, **_kwargs):
+            return {"outcome": "completed"}
+
+        async def get_content_feature_artifact(self, _content_id):
+            return view.dict()
+
+    worker = _v4_worker(
+        monkeypatch, tmp_path, system_store=CompletedStore(), trimodal=True
+    )
+
+    await worker._handle_video_task("video-processing-tasks", "c", _task(upload), None)
+
+    feature_store = worker.feature_store
+    assert feature_store.features == view
+    assert feature_store.contexts == {
+        ("content-1", published.artifact_sha256): pack_content_features(published)
+    }
+    assert worker.observability.named("record_content_processing") == [
+        ("projection_repair",)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_context_that_cannot_be_written_does_not_fail_the_repair(
+    monkeypatch, tmp_path
+):
+    view = ContentFeatures(
+        content_id="content-1",
+        visual_embedding=[1.0],
+        heavy_fields_externalized=True,
+        artifact_uri=str(tmp_path / "gone.npz"),
+        artifact_sha256="a" * 64,
+        artifact_schema_version="content_feature_artifact_v4",
+        artifact_created_at=1.0,
+    )
+
+    class CompletedStore:
+        async def claim_content_processing_run(self, **_kwargs):
+            return {"outcome": "completed"}
+
+        async def get_content_feature_artifact(self, _content_id):
+            return view.dict()
+
+    upload = tmp_path / "upload.mp4"
+    upload.write_bytes(b"video")
+    worker = _v4_worker(
+        monkeypatch, tmp_path, system_store=CompletedStore(), trimodal=True
+    )
+
+    await worker._handle_video_task("video-processing-tasks", "c", _task(upload), None)
+
+    # Recommendation rebuilds the missing context on demand.
+    assert worker.feature_store.contexts == {}
+    assert [name for name, _ in worker.feature_store.calls] == ["features", "status"]
+
+
+@pytest.mark.asyncio
+async def test_worker_without_postgres_writes_the_context_before_the_view(
+    monkeypatch, tmp_path
+):
+    upload = tmp_path / "upload.mp4"
+    upload.write_bytes(b"video")
+    worker = _v4_worker(monkeypatch, tmp_path, system_store=None, trimodal=True)
+
+    await worker._handle_video_task("video-processing-tasks", "c", _task(upload), None)
+
+    feature_store = worker.feature_store
+    assert feature_store.calls == [
+        ("status", "processing"),
+        ("cfmm", "content-1"),
+        ("features", "content-1"),
+        ("status", "completed"),
+    ]
+    assert feature_store.features.artifact_schema_version == (
+        "content_feature_artifact_v4"
+    )

@@ -142,6 +142,7 @@ data:
   MODEL_ARTIFACT_GENERATION_MIN_AGE_HOURS: {{ .Values.appConfig.modelArtifactGenerationMinAgeHours | quote }}
   MODEL_ARTIFACT_ACTIVATION_POLL_SECONDS: {{ .Values.appConfig.modelArtifactActivationPollSeconds | quote }}
   MODEL_CONTENT_PIPELINE_VERSION: {{ .Values.appConfig.contentPipelineVersion | quote }}
+  MODEL_CONTENT_ARTIFACT_FORMAT: {{ .Values.appConfig.contentArtifactFormat | quote }}
   SERVICE_CONTENT_OUTBOX_BATCH_SIZE: {{ .Values.appConfig.contentOutboxBatchSize | quote }}
   SERVICE_CONTENT_OUTBOX_LEASE_SECONDS: {{ .Values.appConfig.contentOutboxLeaseSeconds | quote }}
   SERVICE_CONTENT_OUTBOX_POLL_SECONDS: {{ .Values.appConfig.contentOutboxPollSeconds | quote }}

@@ -11,21 +11,25 @@ reads the exact bytes it was materialized against. Two encodings exist:
   features that were encoded.
 
 Readers accept every encoding, and an artifact once referenced stays readable.
-Writers still publish JSON: v4 may be written only after every service that
-reads artifacts understands it.
+Writers publish JSON unless ``MODEL_CONTENT_ARTIFACT_FORMAT=npz``, which may
+be set only after every service that reads artifacts understands v4. Features
+with a v4 artifact are stored in Postgres and Redis as a serving view
+(``content_serving_view``), so the archive is the only full copy.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
-from typing import Any, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import numpy as np
 
 from video_commerce.common.models import (
+    CONTENT_ARTIFACT_SCHEMA_VERSION_V4,
     ContentFeatures,
     require_full_content_features,
 )
@@ -34,10 +38,11 @@ from video_commerce.data_plane.object_storage import ObjectStorage
 
 CONTENT_ARTIFACT_SCHEMA_VERSION = "content_feature_artifact_v2"
 CONTENT_ARTIFACT_SCHEMA_VERSION_V3 = "content_feature_artifact_v3"
-CONTENT_ARTIFACT_SCHEMA_VERSION_V4 = "content_feature_artifact_v4"
 JSON_CONTENT_ARTIFACT_SCHEMA_VERSIONS = frozenset(
     {CONTENT_ARTIFACT_SCHEMA_VERSION, CONTENT_ARTIFACT_SCHEMA_VERSION_V3}
 )
+# MODEL_CONTENT_ARTIFACT_FORMAT: "json" publishes v2/v3, "npz" publishes v4.
+CONTENT_ARTIFACT_FORMATS = ("json", "npz")
 SUPPORTED_CONTENT_ARTIFACT_SCHEMA_VERSIONS = {
     CONTENT_ARTIFACT_SCHEMA_VERSION,
     CONTENT_ARTIFACT_SCHEMA_VERSION_V3,
@@ -202,28 +207,46 @@ async def load_content_feature_artifact(
         uri, suggested_suffix=content_artifact_suffix(expected_schema)
     )
     try:
-        with open(path, "rb") as handle:
-            payload_bytes = handle.read()
+        # Reading, checksumming, and decoding are CPU work: off the event loop,
+        # which a serving process shares with its requests.
+        return await asyncio.to_thread(
+            _read_verified_content_artifact,
+            path,
+            uri=uri,
+            sha256=expected_sha256,
+            schema_version=expected_schema,
+            content_id=expected_content_id,
+            created_at=reference.get("created_at"),
+        )
     finally:
         if should_delete and os.path.exists(path):
             os.remove(path)
-    if hashlib.sha256(payload_bytes).hexdigest() != expected_sha256:
+
+
+def _read_verified_content_artifact(
+    path: str,
+    *,
+    uri: str,
+    sha256: str,
+    schema_version: str,
+    content_id: str,
+    created_at: Any,
+) -> ContentFeatures:
+    with open(path, "rb") as handle:
+        payload_bytes = handle.read()
+    if hashlib.sha256(payload_bytes).hexdigest() != sha256:
         raise ValueError("content artifact checksum mismatch")
-    features, created_at = decode_content_feature_artifact(
-        payload_bytes, expected_schema
+    features, recorded_created_at = decode_content_feature_artifact(
+        payload_bytes, schema_version
     )
-    if features.content_id != expected_content_id:
+    if features.content_id != content_id:
         raise ValueError("content artifact content_id mismatch")
     return attach_content_artifact_lineage(
         features,
         uri=uri,
-        sha256=expected_sha256,
-        schema_version=expected_schema,
-        created_at=(
-            reference.get("created_at")
-            if reference.get("created_at") is not None
-            else created_at
-        ),
+        sha256=sha256,
+        schema_version=schema_version,
+        created_at=created_at if created_at is not None else recorded_created_at,
     )
 
 
@@ -446,22 +469,40 @@ def _decode_v4_payload(payload_bytes: bytes) -> dict[str, Any]:
 async def publish_content_feature_artifact(
     storage: ObjectStorage,
     features: ContentFeatures,
+    *,
+    artifact_format: str = "json",
 ) -> ContentFeatures:
-    payload = canonical_content_feature_bytes(features)
+    """Publish the features once as an immutable artifact; return them with
+    its lineage attached.
+
+    ``npz`` publishes a v4 archive, after which Postgres and Redis store the
+    features as a serving view (``content_serving_view``).
+    """
+    if artifact_format == "npz":
+        payload = encode_content_feature_artifact_v4(features)
+        schema_version = CONTENT_ARTIFACT_SCHEMA_VERSION_V4
+        content_type = "application/octet-stream"
+    elif artifact_format == "json":
+        payload = canonical_content_feature_bytes(features)
+        schema_version = _artifact_schema_version(features)
+        content_type = "application/json"
+    else:
+        raise ValueError(f"unknown content artifact format {artifact_format!r}")
     digest = hashlib.sha256(payload).hexdigest()
     object_name = storage.build_content_feature_object_name(
         content_id=features.content_id,
         sha256=digest,
+        suffix=content_artifact_suffix(schema_version),
     )
     uri = await storage.persist_immutable_bytes(
         payload,
         object_name=object_name,
-        content_type="application/json",
+        content_type=content_type,
     )
     published = features.copy(deep=True)
     published.artifact_uri = uri
     published.artifact_sha256 = digest
-    published.artifact_schema_version = _artifact_schema_version(features)
+    published.artifact_schema_version = schema_version
     published.artifact_created_at = float(features.created_at)
     return published
 
@@ -472,14 +513,26 @@ async def persist_content_features(
     object_storage: ObjectStorage | None,
     system_store: Any,
     feature_store: Any,
+    artifact_format: str = "json",
+    before_online_projection: Optional[
+        Callable[[ContentFeatures], Awaitable[None]]
+    ] = None,
 ) -> ContentFeatures:
-    """Publish immutable bytes before advancing durable and online pointers."""
+    """Publish immutable bytes before advancing durable and online pointers.
+
+    Returns the full features with the artifact lineage. The stores keep a
+    serving view of them when the artifact is a v4 archive.
+    ``before_online_projection`` gets the published features just before
+    Redis does, e.g. to write the multimodal context a serving view needs.
+    """
     # Checked here too: without object storage nothing below would refuse a
     # serving view, and the durable row would keep a view whose vectors are
     # nowhere.
     require_full_content_features(features, "persisting content features")
     published = (
-        await publish_content_feature_artifact(object_storage, features)
+        await publish_content_feature_artifact(
+            object_storage, features, artifact_format=artifact_format
+        )
         if object_storage is not None
         else features
     )
@@ -489,5 +542,7 @@ async def persist_content_features(
             published.dict(),
             schema_version=published.multimodal_schema_version,
         )
+    if before_online_projection is not None:
+        await before_online_projection(published)
     await feature_store.store_content_features(published.content_id, published)
     return published

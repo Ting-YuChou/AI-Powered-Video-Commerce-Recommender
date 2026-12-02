@@ -270,11 +270,15 @@ class ObjectStorage:
             if os.path.exists(staged_path):
                 os.remove(staged_path)
 
-    def build_content_feature_object_name(self, *, content_id: str, sha256: str) -> str:
+    def build_content_feature_object_name(
+        self, *, content_id: str, sha256: str, suffix: str = ".json"
+    ) -> str:
+        if suffix not in (".json", ".npz"):
+            raise ValueError(f"unsupported content feature artifact suffix {suffix!r}")
         prefix = self.config.prefix.strip("/")
         safe_content_id = self._sanitize_path_segment(content_id)
         safe_sha256 = self._sanitize_path_segment(sha256)
-        path = f"content-features/{safe_content_id}/{safe_sha256}.json"
+        path = f"content-features/{safe_content_id}/{safe_sha256}{suffix}"
         return f"{prefix}/{path}" if prefix else path
 
     async def materialize_for_processing(

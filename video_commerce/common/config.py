@@ -110,6 +110,16 @@ class ModelConfig(BaseSettings):
         "temporal-multimodal-v3",
         description="Operational idempotency version for content processing tasks",
     )
+    content_artifact_format: str = Field(
+        "json",
+        description=(
+            "Encoding of new content feature artifacts: json (v2/v3) or npz "
+            "(v4). With npz, Postgres and Redis keep a serving view and the "
+            "archive holds the frame and text embeddings. Requires "
+            "OBJECT_STORAGE_BACKEND=s3; every content feature reader must "
+            "read v4 first."
+        ),
+    )
     retrieval_visual_attention_shadow: bool = Field(
         True,
         env="RETRIEVAL_VISUAL_ATTENTION_SHADOW",
@@ -3305,6 +3315,18 @@ class Config:
             errors.append("Model minimum keyframes must not exceed maximum keyframes")
         if self.model_config.ocr_backend not in {"paddle", "tesseract"}:
             errors.append("Model OCR backend must be paddle or tesseract")
+        if self.model_config.content_artifact_format not in {"json", "npz"}:
+            errors.append("Model content artifact format must be json or npz")
+        elif (
+            self.model_config.content_artifact_format == "npz"
+            and self.object_storage_config.backend != "s3"
+        ):
+            # Postgres and Redis then keep only a serving view, so the archive
+            # is the only copy of the embeddings: a local file lives in one
+            # container and no other service can read it.
+            errors.append(
+                "MODEL_CONTENT_ARTIFACT_FORMAT=npz requires OBJECT_STORAGE_BACKEND=s3"
+            )
         if not 0.0 <= self.model_config.keyframe_scene_threshold <= 1.0:
             errors.append("Model keyframe scene threshold must be between 0.0 and 1.0")
         if self.model_config.keyframe_floor_seconds <= 0:

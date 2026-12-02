@@ -653,6 +653,101 @@ def require_full_content_features(features: Any, purpose: str) -> None:
         )
 
 
+# Features published as this archive are stored in Postgres and Redis as a
+# serving view: the archive keeps the embeddings the view leaves out.
+CONTENT_ARTIFACT_SCHEMA_VERSION_V4 = "content_feature_artifact_v4"
+
+
+def _references_v4_artifact(
+    uri: Any, sha256: Any, schema_version: Any, created_at: Any
+) -> bool:
+    return bool(
+        uri
+        and sha256
+        and created_at is not None
+        and schema_version == CONTENT_ARTIFACT_SCHEMA_VERSION_V4
+    )
+
+
+def _without_text_embeddings(items: Any) -> List[Any]:
+    return [
+        {key: value for key, value in item.items() if key != "text_embedding"}
+        if isinstance(item, dict)
+        else item
+        for item in items or []
+    ]
+
+
+def stored_as_serving_view(features: Any) -> bool:
+    """Whether these full features are stored as a serving view.
+
+    Only features whose immutable artifact is a v4 archive, which is written
+    once ``MODEL_CONTENT_ARTIFACT_FORMAT=npz`` is set. Features with a JSON
+    artifact, or none (no object storage), are stored whole.
+    """
+    return not getattr(features, "heavy_fields_externalized", False) and (
+        _references_v4_artifact(
+            getattr(features, "artifact_uri", None),
+            getattr(features, "artifact_sha256", None),
+            getattr(features, "artifact_schema_version", None),
+            getattr(features, "artifact_created_at", None),
+        )
+    )
+
+
+def content_serving_view(features: "ContentFeatures") -> "ContentFeatures":
+    """The features as Postgres and Redis store them.
+
+    For features with a v4 artifact, a serving view: no frame embeddings,
+    frame timestamps, or OCR/ASR text embeddings. Everything serving reads
+    stays, as do the OCR and ASR text and timings. Other features are
+    returned unchanged.
+    """
+    if not stored_as_serving_view(features):
+        return features
+    audio = features.audio_features
+    return features.copy(
+        update={
+            "frame_embeddings": [],
+            "frame_timestamps_seconds": [],
+            "ocr_tracks": _without_text_embeddings(features.ocr_tracks),
+            "audio_features": (
+                audio.copy(
+                    update={
+                        "asr_segments": _without_text_embeddings(audio.asr_segments)
+                    }
+                )
+                if audio is not None
+                else None
+            ),
+            "heavy_fields_externalized": True,
+        }
+    )
+
+
+def content_serving_view_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """``content_serving_view`` for the field dict the durable row stores."""
+    if fields.get("heavy_fields_externalized") or not _references_v4_artifact(
+        fields.get("artifact_uri"),
+        fields.get("artifact_sha256"),
+        fields.get("artifact_schema_version"),
+        fields.get("artifact_created_at"),
+    ):
+        return fields
+    view = dict(fields)
+    view["frame_embeddings"] = []
+    view["frame_timestamps_seconds"] = []
+    view["ocr_tracks"] = _without_text_embeddings(fields.get("ocr_tracks"))
+    audio = fields.get("audio_features")
+    if isinstance(audio, dict):
+        view["audio_features"] = {
+            **audio,
+            "asr_segments": _without_text_embeddings(audio.get("asr_segments")),
+        }
+    view["heavy_fields_externalized"] = True
+    return view
+
+
 class RealtimeWindowFeatures(BaseModel):
     """Realtime aggregate features produced by the Flink interaction pipeline."""
 

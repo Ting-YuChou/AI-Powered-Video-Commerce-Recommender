@@ -37,12 +37,15 @@ from video_commerce.data_plane.kafka_client import (
     close_kafka,
 )
 from video_commerce.ml.content_artifacts import content_artifact_reference
+from video_commerce.ml.content_multimodal_cache import (
+    cache_content_multimodal_context,
+    is_current_multimodal_context,
+)
 from video_commerce.ml.model_artifacts import ModelArtifactManager
 from video_commerce.ml.temporal_multimodal import pack_content_features
 from video_commerce.common.models import (
     CandidateProduct,
     ContentFeatures,
-    ContentFeaturesServingViewError,
     ProductRecommendation,
     RecommendationRequest,
     UserFeatures,
@@ -1339,19 +1342,9 @@ async def startup_event():
         )
         await system_store.initialize()
         await _warm_impression_outbox_pool(runtime)
-        recommendation_config = runtime.config.recommendation_config
-        if recommendation_config.content_features_rehydrate_enabled:
-            content_feature_rehydrator = ContentFeatureRehydrator(
-                feature_store=feature_store,
-                system_store=system_store,
-                max_concurrency=(
-                    recommendation_config.content_features_rehydrate_max_concurrency
-                ),
-                negative_ttl_seconds=(
-                    recommendation_config.content_features_rehydrate_negative_ttl_seconds
-                ),
-                observability=runtime.observability,
-            )
+    content_feature_rehydrator = _build_content_feature_rehydrator(
+        runtime, system_store
+    )
 
     if (
         os.getenv("ENVIRONMENT", "").lower() == "production"
@@ -2464,7 +2457,13 @@ async def get_recommendations(
 
         stage_started = time.perf_counter()
         client_connected = not await _is_request_disconnected(http_request)
-        if client_connected and content_cache_writes_allowed:
+        # A ranking without the multimodal context it should have had is not
+        # cached: the next request may have the context.
+        if (
+            client_connected
+            and content_cache_writes_allowed
+            and not (ranking_profile or {}).get("temporal_multimodal_skipped")
+        ):
             _schedule_best_effort_task(
                 "cache_recommendations",
                 feature_store.cache_recommendations(
@@ -2774,24 +2773,54 @@ async def _rank_candidates_for_request(
     http_request: Request,
     content_features: Optional[ContentFeatures] = None,
 ) -> Tuple[List[ProductRecommendation], Dict[str, Any]]:
+    """Rank with the trimodal context when enabled.
+
+    The profile carries ``temporal_multimodal_skipped`` (the reason) when the
+    content's context was unavailable, so the result is not cached.
+    """
     runtime = app.state.runtime
     deadline_unix_seconds = _ranking_deadline_unix_seconds(runtime)
     serving_context = dict(context)
+    skipped_reason = None
     if content_features is not None and getattr(
         runtime.config.ranking_config, "trimodal_enabled", False
     ):
-        try:
-            packed_context = pack_content_features(content_features)
-        except ContentFeaturesServingViewError:
-            # A serving view leaves the frame and text embeddings in the
-            # artifact: rank without the multimodal context instead of
-            # failing the request.
-            runtime.observability.record_trimodal_context_skipped("serving_view")
-        else:
+        packed_context, skipped_reason = await _ranking_multimodal_context(
+            runtime, content_features
+        )
+        if packed_context is not None:
             serving_context["temporal_multimodal"] = packed_context
             runtime.observability.record_trimodal_payload_bytes(
                 len(json_dumps(packed_context))
             )
+    recommendations, ranking_profile = await _rank_with_serving_context(
+        candidates=candidates,
+        user_features=user_features,
+        serving_context=serving_context,
+        product_metadata_map=product_metadata_map,
+        k=k,
+        http_request=http_request,
+        deadline_unix_seconds=deadline_unix_seconds,
+    )
+    if skipped_reason is not None:
+        ranking_profile = {
+            **dict(ranking_profile or {}),
+            "temporal_multimodal_skipped": skipped_reason,
+        }
+    return recommendations, ranking_profile
+
+
+async def _rank_with_serving_context(
+    *,
+    candidates: List[CandidateProduct],
+    user_features: UserFeatures,
+    serving_context: Dict[str, Any],
+    product_metadata_map: Dict[str, Dict[str, Any]],
+    k: int,
+    http_request: Request,
+    deadline_unix_seconds: Optional[float],
+) -> Tuple[List[ProductRecommendation], Dict[str, Any]]:
+    runtime = app.state.runtime
     if ranking_coordinator_client_pool:
         try:
             return await _rank_candidates_coordinator(
@@ -3255,6 +3284,102 @@ async def _read_content_features(content_id: str) -> Optional[ContentFeatures]:
     if features is not None or content_feature_rehydrator is None:
         return features
     return await content_feature_rehydrator.load(content_id)
+
+
+_HOT_PATH_READ_FAILED = object()
+
+
+async def _ranking_multimodal_context(
+    runtime, features: ContentFeatures
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The packed multimodal context trimodal ranking sends, or why it has none.
+
+    Full features are packed here. A serving view leaves the embeddings in
+    its artifact, so its context comes from ``cfmm:``. Only a real miss (or
+    an entry in another wire format) is rebuilt, by the rehydrator from the
+    artifact, under the hot-path timeout; the rebuild keeps running past it
+    for the next request. A read that timed out or failed is not a miss:
+    rebuilding then would load the artifact on every request while Redis is
+    slow. Without a context the request is ranked without one and counted.
+    """
+    if not features.heavy_fields_externalized:
+        return pack_content_features(features), None
+    if features.artifact_sha256 and feature_store is not None:
+        cached = await _bounded_hot_path_read(
+            runtime,
+            "content_multimodal_context",
+            feature_store.get_content_multimodal_context(
+                features.content_id, features.artifact_sha256
+            ),
+            _HOT_PATH_READ_FAILED,
+        )
+        if cached is _HOT_PATH_READ_FAILED:
+            return None, _record_trimodal_context_skipped(
+                runtime, "multimodal_context_read_failed"
+            )
+        if is_current_multimodal_context(cached):
+            return cached, None
+        if content_feature_rehydrator is not None:
+            rebuilt = await _bounded_hot_path_read(
+                runtime,
+                "content_multimodal_context_rebuild",
+                content_feature_rehydrator.load_multimodal_context(features),
+                None,
+            )
+            if rebuilt is not None:
+                return rebuilt, None
+    return None, _record_trimodal_context_skipped(
+        runtime, "multimodal_context_missing"
+    )
+
+
+def _record_trimodal_context_skipped(runtime, reason: str) -> str:
+    runtime.observability.record_trimodal_context_skipped(reason)
+    return reason
+
+
+def _build_content_feature_rehydrator(
+    runtime, system_store: Optional[SystemStore]
+) -> Optional[ContentFeatureRehydrator]:
+    """Repairs online content projections after they expire.
+
+    Content features are reloaded from Postgres when rehydration is on.
+    Serving views' cfmm contexts are rebuilt from their artifacts whenever
+    trimodal ranking is on, independently of that setting.
+    """
+    recommendation_config = runtime.config.recommendation_config
+    rehydrate_features = bool(
+        system_store is not None
+        and recommendation_config.content_features_rehydrate_enabled
+    )
+    rebuild_contexts = bool(
+        getattr(runtime.config.ranking_config, "trimodal_enabled", False)
+    )
+    if not rehydrate_features and not rebuild_contexts:
+        return None
+    return ContentFeatureRehydrator(
+        feature_store=feature_store,
+        system_store=system_store if rehydrate_features else None,
+        max_concurrency=recommendation_config.content_features_rehydrate_max_concurrency,
+        negative_ttl_seconds=(
+            recommendation_config.content_features_rehydrate_negative_ttl_seconds
+        ),
+        observability=runtime.observability,
+        multimodal_context_loader=(
+            _rebuild_content_multimodal_context if rebuild_contexts else None
+        ),
+    )
+
+
+async def _rebuild_content_multimodal_context(
+    features: ContentFeatures,
+) -> Optional[Dict[str, Any]]:
+    """Rehydrator loader: a serving view's context from its artifact, cached."""
+    if object_storage is None or feature_store is None:
+        raise RuntimeError("object storage is not initialized")
+    return await cache_content_multimodal_context(
+        feature_store, features, object_storage=object_storage
+    )
 
 
 async def _read_din_sequences_strict(runtime, user_id: str, as_of_ts: float):

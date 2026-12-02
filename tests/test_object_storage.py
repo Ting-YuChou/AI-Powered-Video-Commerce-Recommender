@@ -277,6 +277,16 @@ def test_raw_subprefix_leaves_artifact_and_feature_keys_unchanged(tmp_path):
         storage.build_content_feature_object_name(content_id="c1", sha256="abc")
         == "uploads/content-features/c1/abc.json"
     )
+    assert (
+        storage.build_content_feature_object_name(
+            content_id="c1", sha256="abc", suffix=".npz"
+        )
+        == "uploads/content-features/c1/abc.npz"
+    )
+    with pytest.raises(ValueError, match="suffix"):
+        storage.build_content_feature_object_name(
+            content_id="c1", sha256="abc", suffix=".pkl"
+        )
 
 
 @pytest.mark.parametrize(

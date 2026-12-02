@@ -12,7 +12,17 @@ import json
 import time
 import asyncio
 import logging
-from typing import Dict, List, Any, Optional, Union, Iterable, Tuple, Set
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 import numpy as np
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -26,6 +36,7 @@ from video_commerce.common.models import (
     RealtimeWindowFeatures,
     InteractionType,
     SystemMetrics,
+    content_serving_view,
 )
 from video_commerce.common.cache_codec import (
     CacheDecodeError,
@@ -76,6 +87,8 @@ class FeatureStore:
     """
 
     CACHE_KEY_TYPES = {
+        # Rebuilt from the content artifact on a miss.
+        "content_multimodal_context",
         "recommendations_cache",
         "candidate_cache",
         "product_metadata",
@@ -104,6 +117,8 @@ class FeatureStore:
         self.prefixes = {
             "user_features": "uf:",
             "content_features": "cf:",
+            # cfmm:<content_id>:<artifact_sha256>
+            "content_multimodal_context": "cfmm:",
             "content_status": "cs:",
             "user_interactions": "ui:",
             "user_interactions_zset": "uiz:",
@@ -771,8 +786,13 @@ class FeatureStore:
 
     # Content Features Management
     async def store_content_features(self, content_id: str, features: ContentFeatures):
-        """Store content features in cache."""
+        """Store content features in cache.
+
+        Features with a v4 artifact are stored, and kept in memory, as a
+        serving view.
+        """
         try:
+            features = content_serving_view(features)
             key = f"{self.prefixes['content_features']}{content_id}"
             data = pack_cache_payload("content_features", features.dict())
             self.mark_content_features_known(content_id, features)
@@ -788,6 +808,55 @@ class FeatureStore:
 
         except Exception as e:
             logger.error(f"Error storing content features for {content_id}: {e}")
+
+    async def scan_content_feature_ids(self) -> AsyncIterator[str]:
+        """Content ids that have features in Redis (``cf:*``), by SCAN.
+
+        SCAN may return a key more than once.
+        """
+        client = self._client_for_key_type("content_features")
+        prefix = self.prefixes["content_features"]
+        async for raw_key in client.scan_iter(match=f"{prefix}*", count=1000):
+            key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
+            if key.startswith(prefix) and len(key) > len(prefix):
+                yield key[len(prefix) :]
+
+    def _content_multimodal_context_key(
+        self, content_id: str, artifact_sha256: str
+    ) -> str:
+        if not content_id or not artifact_sha256:
+            raise ValueError("content id and artifact sha256 are required")
+        prefix = self.prefixes["content_multimodal_context"]
+        return f"{prefix}{content_id}:{artifact_sha256}"
+
+    async def store_content_multimodal_context(
+        self, content_id: str, artifact_sha256: str, context: Dict[str, Any]
+    ) -> None:
+        """Cache the ranking multimodal context of a serving view's artifact.
+
+        ``context`` is ``pack_content_features`` of the full features. Keyed
+        by artifact, so a reprocessed video never pairs with an old context.
+        """
+        key = self._content_multimodal_context_key(content_id, artifact_sha256)
+        await self._client_for_key_type("content_multimodal_context").setex(
+            key,
+            self.cache_config.content_features_ttl,
+            pack_cache_payload("content_multimodal_context", context),
+        )
+
+    async def get_content_multimodal_context(
+        self, content_id: str, artifact_sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        key = self._content_multimodal_context_key(content_id, artifact_sha256)
+        raw = await self._client_for_key_type("content_multimodal_context").get(key)
+        if raw is None:
+            return None
+        try:
+            context = unpack_cache_payload(raw, "content_multimodal_context")
+        except CacheDecodeError as exc:
+            logger.warning("content_multimodal_context_decode_failed: %s", exc)
+            return None
+        return context if isinstance(context, dict) else None
 
     async def get_content_features(self, content_id: str) -> Optional[ContentFeatures]:
         """Get content features from cache."""

@@ -46,6 +46,10 @@ from video_commerce.ml.content_artifacts import (
     persist_content_features,
     publish_content_feature_artifact,
 )
+from video_commerce.ml.content_multimodal_cache import (
+    cache_content_multimodal_context,
+    uses_multimodal_context_cache,
+)
 from video_commerce.common.models import ContentFeatures
 from video_commerce.data_plane.feature_store import FeatureStore
 from video_commerce.data_plane.object_storage import ObjectStorage
@@ -385,7 +389,9 @@ class VideoProcessorWorker:
                     raise RuntimeError("content processing lease was lost")
                 if self.object_storage is not None:
                     features = await publish_content_feature_artifact(
-                        self.object_storage, features
+                        self.object_storage,
+                        features,
+                        artifact_format=self._content_artifact_format(),
                     )
                 completed = await self.system_store.complete_content_processing_run(
                     content_id=content_id,
@@ -405,6 +411,10 @@ class VideoProcessorWorker:
                     object_storage=self.object_storage,
                     system_store=self.system_store,
                     feature_store=self.feature_store,
+                    artifact_format=self._content_artifact_format(),
+                    # Before Redis: a request that finds a serving view
+                    # should find its multimodal context too.
+                    before_online_projection=self._cache_multimodal_context,
                 )
 
             has_visual_embedding = self._record_modality_outcomes(features)
@@ -592,8 +602,40 @@ class VideoProcessorWorker:
 
     async def _project_completed_features(self, features: ContentFeatures) -> None:
         """Repair online projections from the durable content artifact."""
+        # Before the features: a request that finds a serving view should
+        # find its multimodal context too.
+        await self._cache_multimodal_context(features)
         await self.feature_store.store_content_features(features.content_id, features)
         await self.feature_store.update_content_status(features.content_id, "completed")
+
+    def _content_artifact_format(self) -> str:
+        model_config = getattr(self.config, "model_config", None)
+        return str(getattr(model_config, "content_artifact_format", "json"))
+
+    def _trimodal_ranking_enabled(self) -> bool:
+        ranking_config = getattr(self.config, "ranking_config", None)
+        return bool(getattr(ranking_config, "trimodal_enabled", False))
+
+    async def _cache_multimodal_context(self, features: ContentFeatures) -> None:
+        """Write the trimodal ranking context of content stored as a serving view.
+
+        Only with RANKING_TRIMODAL_ENABLED. For a durable serving view (a
+        repair) this loads the artifact. A failure is logged, not raised: the
+        recommendation service rebuilds a missing context from the artifact.
+        """
+        if not self._trimodal_ranking_enabled() or not uses_multimodal_context_cache(
+            features
+        ):
+            return
+        try:
+            await cache_content_multimodal_context(
+                self.feature_store, features, object_storage=self.object_storage
+            )
+        except Exception as exc:
+            logger.warning(
+                "content_multimodal_context_write_failed",
+                extra={"content_id": features.content_id, "error": str(exc)},
+            )
 
     async def _renew_processing_lease(
         self,

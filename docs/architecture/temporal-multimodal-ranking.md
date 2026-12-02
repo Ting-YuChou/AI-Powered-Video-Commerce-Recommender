@@ -57,7 +57,9 @@
   embedding). Immutable envelope schemas: `content_feature_artifact_v2` and
   `_v3` are canonical JSON; `content_feature_artifact_v4` is an `.npz` archive
   (see [Content feature artifacts](../operations/event-and-artifact-reliability.md#content-feature-artifacts)).
-  Readers accept all three; writers still publish JSON.
+  Readers accept all three. Writers publish JSON unless
+  `MODEL_CONTENT_ARTIFACT_FORMAT=npz`, which also stores the features as a
+  serving view and serves trimodal ranking from the `cfmm:` cache.
 - Ranking feature schema: `ranking_v4_01_temporal_trimodal`.
 - Ranking runtime supports payload versions 1 through 4. V4 carries bounded
   fp16 tensors plus timestamps and masks in `multimodal_context`; it never
