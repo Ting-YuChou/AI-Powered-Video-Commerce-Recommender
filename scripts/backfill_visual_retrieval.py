@@ -16,6 +16,7 @@ from video_commerce.ml.content_artifacts import (
     load_content_feature_artifact,
     persist_content_features,
 )
+from video_commerce.ml.content_multimodal_cache import cache_content_multimodal_context
 from video_commerce.ml.visual_retrieval import (
     load_visual_retrieval_checkpoint,
     upgrade_content_features_to_visual_retrieval_v3,
@@ -43,6 +44,7 @@ async def run(*, limit: int, apply: bool) -> int:
     await feature_store.initialize()
     upgraded = []
     skipped = {}
+    context_failures = {}
     try:
         # Only rows it can upgrade: content without features, or with older
         # ones, needs the temporal backfill first and would otherwise fill
@@ -74,11 +76,29 @@ async def run(*, limit: int, apply: bool) -> int:
                 clip_revision=lineage["clip_revision"],
             )
             if apply:
+
+                async def cache_context(published, content_id=content_id):
+                    # The new artifact has a new key; the old context expires
+                    # with its TTL. A failure is reported, not fatal: the
+                    # recommendation service rebuilds a missing context.
+                    try:
+                        await cache_content_multimodal_context(
+                            feature_store, published, object_storage=storage
+                        )
+                    except Exception as exc:
+                        context_failures[content_id] = str(exc)
+
                 await persist_content_features(
                     updated,
                     object_storage=storage,
                     system_store=store,
                     feature_store=feature_store,
+                    artifact_format=model_config.content_artifact_format,
+                    before_online_projection=(
+                        cache_context
+                        if config.ranking_config.trimodal_enabled
+                        else None
+                    ),
                 )
             upgraded.append(content_id)
         print(
@@ -89,6 +109,7 @@ async def run(*, limit: int, apply: bool) -> int:
                     "upgradable": len(upgraded),
                     "content_ids": upgraded,
                     "skipped": skipped,
+                    "context_failures": context_failures,
                 },
                 indent=2,
                 sort_keys=True,

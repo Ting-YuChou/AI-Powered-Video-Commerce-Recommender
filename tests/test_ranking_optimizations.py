@@ -3396,12 +3396,23 @@ async def test_recommendation_local_ranking_path_passes_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("serving_view", [False, True])
-async def test_trimodal_ranking_skips_the_context_of_a_serving_view(
-    monkeypatch, serving_view
+@pytest.mark.parametrize(
+    "case",
+    [
+        "full",
+        "view_cached",
+        "view_rebuilt",
+        "view_stale",
+        "view_unavailable",
+        "view_read_failed",
+    ],
+)
+async def test_trimodal_ranking_reads_a_serving_views_context_from_its_cache(
+    monkeypatch, case
 ):
-    # A serving view keeps its frame and text embeddings in the artifact. The
-    # request is ranked without the multimodal context instead of failing.
+    # A serving view keeps its frame and text embeddings in the artifact:
+    # ranking reads the packed context from cfmm, has the rehydrator rebuild
+    # a missing one, and otherwise ranks without it instead of failing.
     class CapturingRankingBatcher:
         context = None
 
@@ -3429,16 +3440,45 @@ async def test_trimodal_ranking_skips_the_context_of_a_serving_view(
         def record_trimodal_payload_bytes(self, byte_count):
             self.payload_bytes.append(byte_count)
 
+    cached_context = {"schema_version": "temporal_multimodal_v2", "cached": True}
+    rebuilt_context = {"schema_version": "temporal_multimodal_v2", "rebuilt": True}
+
+    class FeatureStore:
+        reads = []
+
+        async def get_content_multimodal_context(self, content_id, artifact_sha256):
+            self.reads.append((content_id, artifact_sha256))
+            if case == "view_read_failed":
+                raise ConnectionError("cache redis unavailable")
+            if case == "view_stale":
+                # Written by a version with another wire format.
+                return {"schema_version": "temporal_multimodal_v1"}
+            return cached_context if case == "view_cached" else None
+
+    class Rehydrator:
+        rebuilds = []
+
+        async def load_multimodal_context(self, features):
+            self.rebuilds.append(features.content_id)
+            return rebuilt_context if case in {"view_rebuilt", "view_stale"} else None
+
     ranking_batcher = CapturingRankingBatcher()
     observability = Observability()
+    feature_store = FeatureStore()
+    rehydrator = Rehydrator()
     runtime = SimpleNamespace(
         config=SimpleNamespace(
             ranking_config=SimpleNamespace(trimodal_enabled=True),
+            cache_config=SimpleNamespace(hot_path_read_timeout_ms=1000),
             service_topology_config=SimpleNamespace(
                 ranking_coordinator_request_timeout_seconds=1.0
             ),
         ),
         observability=observability,
+    )
+    monkeypatch.setattr(recommendation_api_module, "feature_store", feature_store)
+    monkeypatch.setattr(
+        recommendation_api_module, "content_feature_rehydrator", rehydrator
     )
     monkeypatch.setattr(
         recommendation_api_module.app.state, "runtime", runtime, raising=False
@@ -3448,15 +3488,20 @@ async def test_trimodal_ranking_skips_the_context_of_a_serving_view(
         recommendation_api_module, "ranking_coordinator_client_pool", None
     )
     monkeypatch.setattr(recommendation_api_module, "ranking_client_pool", None)
+    serving_view = case != "full"
     content = ContentFeatures(
         content_id="video-1",
         visual_embedding=[0.0] * 512,
         frame_embeddings=[] if serving_view else [[0.5] * 512],
         frame_timestamps_seconds=[] if serving_view else [1.0],
         heavy_fields_externalized=serving_view,
+        artifact_sha256="a" * 64,
     )
 
-    recommendations, _ = await recommendation_api_module._rank_candidates_for_request(
+    (
+        recommendations,
+        ranking_profile,
+    ) = await recommendation_api_module._rank_candidates_for_request(
         candidates=[
             CandidateProduct(product_id="p1", combined_score=1.0, source="test")
         ],
@@ -3470,14 +3515,37 @@ async def test_trimodal_ranking_skips_the_context_of_a_serving_view(
 
     assert [item.product_id for item in recommendations] == ["p1"]
     assert ranking_batcher.context["surface"] == "feed"
-    if serving_view:
-        assert "temporal_multimodal" not in ranking_batcher.context
-        assert observability.skipped == ["serving_view"]
-        assert observability.payload_bytes == []
+    sent = ranking_batcher.context.get("temporal_multimodal")
+    if case == "full":
+        # Packed from the features; Redis is not read.
+        assert sent["visual"]["rows"] == 1
+        assert feature_store.reads == []
     else:
-        assert ranking_batcher.context["temporal_multimodal"]["visual"]["rows"] == 1
+        assert feature_store.reads == [("video-1", "a" * 64)]
+    # Only a real miss is rebuilt: a failed or slow read is not one.
+    assert rehydrator.rebuilds == (
+        ["video-1"]
+        if case in {"view_rebuilt", "view_stale", "view_unavailable"}
+        else []
+    )
+    if case == "view_cached":
+        assert sent == cached_context
+    if case in {"view_rebuilt", "view_stale"}:
+        assert sent == rebuilt_context
+    skipped = {
+        "view_unavailable": "multimodal_context_missing",
+        "view_read_failed": "multimodal_context_read_failed",
+    }.get(case)
+    if skipped is not None:
+        assert sent is None
+        assert observability.skipped == [skipped]
+        assert observability.payload_bytes == []
+        # The handler does not cache a ranking that lacks its context.
+        assert ranking_profile["temporal_multimodal_skipped"] == skipped
+    else:
         assert observability.skipped == []
         assert len(observability.payload_bytes) == 1
+        assert "temporal_multimodal_skipped" not in ranking_profile
 
 
 @pytest.mark.asyncio
@@ -3676,6 +3744,230 @@ async def test_missing_content_features_skips_candidate_and_recommendation_cache
     assert feature_store.recommendation_cache_writes == 0
     assert "cache_candidate_products" not in scheduled_names
     assert "cache_recommendations" not in scheduled_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_available", [True, False])
+async def test_a_ranking_without_its_multimodal_context_is_not_cached(
+    monkeypatch, context_available
+):
+    # A serving view whose cfmm context is missing is ranked without it; that
+    # result must not be served from the recommendation cache afterwards.
+    recommendation_api_module._recommendation_singleflight.clear()
+    scheduled_tasks = []
+    scheduled_names = []
+    view = ContentFeatures(
+        content_id="content-1",
+        visual_embedding=[0.0] * 512,
+        heavy_fields_externalized=True,
+        artifact_sha256="a" * 64,
+    )
+    context = {"schema_version": "temporal_multimodal_v2"}
+
+    class FakeFeatureStore:
+        def __init__(self):
+            self.recommendation_cache_writes = 0
+
+        async def get_user_serving_context(
+            self, user_id, sequence_limit=200, cache_default=False
+        ):
+            return UserFeatures(user_id=user_id, total_interactions=1), {
+                **_default_user_sequence_token(),
+                "length": 1,
+            }
+
+        async def get_content_features(self, content_id):
+            return view
+
+        async def get_content_multimodal_context(self, content_id, artifact_sha256):
+            return context if context_available else None
+
+        async def get_content_processed_time(self, content_id):
+            return 123.0
+
+        async def get_cached_recommendations(self, user_id, cache_key):
+            return None
+
+        async def get_cached_candidate_products(self, user_id, cache_key):
+            return None
+
+        def generate_context_hash(self, context):
+            return hashlib.md5(json.dumps(context, sort_keys=True).encode()).hexdigest()
+
+        async def cache_candidate_products(
+            self, user_id, cache_key, candidates, user_features=None
+        ):
+            return None
+
+        async def get_product_metadata_batch(self, product_ids):
+            return {
+                product_id: {
+                    "title": f"Product {product_id}",
+                    "price": 10.0,
+                    "category": "cat",
+                    "brand": "brand",
+                    "active": True,
+                    "in_stock": True,
+                }
+                for product_id in product_ids
+            }
+
+        def prime_product_metadata_memory_cache(self, metadata):
+            return None
+
+        async def store_product_metadata_batch(self, metadata):
+            return None
+
+        async def cache_recommendations(
+            self, user_id, cache_key, recommendations, user_features=None
+        ):
+            self.recommendation_cache_writes += 1
+
+        async def log_recommendation_request(self, user_id, count, response_time):
+            return None
+
+    class FakeRecommendationEngine:
+        loaded_two_tower_version = "two-tower-test"
+        loaded_sasrec_version = None
+        cf_engine = SimpleNamespace(model_version="two-tower-test")
+
+        async def generate_candidates(
+            self,
+            user_id,
+            content_features=None,
+            context=None,
+            k_per_source=100,
+            include_profile=False,
+            user_features=None,
+            user_interactions=None,
+        ):
+            return [
+                CandidateProduct(product_id="p1", combined_score=1.0, source="test")
+            ], {"path": "fake", "candidate_count": 1}
+
+        async def get_trending_recommendations(self, k):
+            return []
+
+    class FakeVectorSearch:
+        def get_catalog_version_context(self):
+            return {"catalog_version": 1, "last_updated": 1, "product_count": 1}
+
+        async def get_product_metadata_batch(self, product_ids):
+            return {}
+
+    class FakeRankingBatcher:
+        context = None
+
+        async def rank_candidates(
+            self,
+            candidates,
+            user_features,
+            context,
+            k,
+            product_metadata_map=None,
+            include_profile=False,
+            deadline_unix_seconds=None,
+        ):
+            self.context = context
+            return [_recommendation("p1", 1.0)], {"path": "fake", "ranked_count": 1}
+
+    class FakeObservability:
+        def __init__(self):
+            self.skipped = []
+
+        def record_recommendation(self, **kwargs):
+            return None
+
+        def record_trimodal_context_skipped(self, reason):
+            self.skipped.append(reason)
+
+        def record_trimodal_payload_bytes(self, byte_count):
+            return None
+
+    def schedule_task(task_name, awaitable, timeout_seconds=0.25):
+        scheduled_names.append(task_name)
+        task = asyncio.create_task(awaitable)
+        scheduled_tasks.append(task)
+        return task
+
+    feature_store = FakeFeatureStore()
+    ranking_batcher = FakeRankingBatcher()
+    observability = FakeObservability()
+    runtime = SimpleNamespace(
+        service_name="recommendation-service",
+        active_requests=0,
+        handled_requests=0,
+        max_active_requests=0,
+        observability=observability,
+        config=SimpleNamespace(
+            service_topology_config=SimpleNamespace(max_inflight_recommendations=0),
+            recommendation_config=RecommendationConfig(),
+            ranking_config=SimpleNamespace(trimodal_enabled=True),
+            cache_config=SimpleNamespace(
+                hot_path_read_timeout_ms=1000,
+                candidate_cache_race_timeout_ms=5,
+                recommendation_cache_race_timeout_ms=5,
+                background_write_timeout_ms=1000,
+            ),
+            monitoring_config=SimpleNamespace(
+                enable_profiling_logs=True,
+                profiling_log_min_duration_ms=999999,
+            ),
+            model_config=SimpleNamespace(ranking_model_path=None),
+            vector_config=SimpleNamespace(index_path=None),
+        ),
+    )
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            worker_process_id=123,
+            worker_active_requests_at_entry=1,
+            worker_handled_requests=7,
+            request_started_at=time.perf_counter(),
+        )
+    )
+
+    monkeypatch.setattr(
+        recommendation_api_module.app.state, "runtime", runtime, raising=False
+    )
+    monkeypatch.setattr(recommendation_api_module, "feature_store", feature_store)
+    monkeypatch.setattr(recommendation_api_module, "content_feature_rehydrator", None)
+    monkeypatch.setattr(
+        recommendation_api_module, "recommendation_engine", FakeRecommendationEngine()
+    )
+    monkeypatch.setattr(recommendation_api_module, "vector_search", FakeVectorSearch())
+    monkeypatch.setattr(recommendation_api_module, "ranking_batcher", ranking_batcher)
+    monkeypatch.setattr(
+        recommendation_api_module, "ranking_coordinator_client_pool", None
+    )
+    monkeypatch.setattr(recommendation_api_module, "ranking_client_pool", None)
+    monkeypatch.setattr(
+        recommendation_api_module,
+        "ranking_model",
+        SimpleNamespace(model_version="ranking-test"),
+    )
+    monkeypatch.setattr(recommendation_api_module, "kafka_manager", None)
+    monkeypatch.setattr(
+        recommendation_api_module, "_schedule_best_effort_task", schedule_task
+    )
+
+    result = await recommendation_api_module.get_recommendations(
+        request,
+        Response(),
+        RecommendationRequest(user_id="u1", content_id="content-1", k=1),
+    )
+    if scheduled_tasks:
+        await asyncio.gather(*scheduled_tasks)
+    payload = json.loads(result.body)
+
+    assert payload["recommendations"][0]["product_id"] == "p1"
+    if context_available:
+        assert ranking_batcher.context["temporal_multimodal"] == context
+        assert feature_store.recommendation_cache_writes == 1
+    else:
+        assert "temporal_multimodal" not in ranking_batcher.context
+        assert observability.skipped == ["multimodal_context_missing"]
+        assert feature_store.recommendation_cache_writes == 0
+        assert "cache_recommendations" not in scheduled_names
 
 
 @pytest.mark.asyncio

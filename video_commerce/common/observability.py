@@ -964,6 +964,13 @@ class ObservabilityManager:
             ["outcome"],
             registry=self.registry,
         )
+        self.content_multimodal_context_rebuilds_total = Counter(
+            "video_commerce_content_multimodal_context_rebuilds_total",
+            "Serving-view cfmm multimodal contexts rebuilt from the content "
+            "artifact on a miss (rebuilt, empty, error, negative_cached, shed)",
+            ["outcome"],
+            registry=self.registry,
+        )
         self.content_task_publisher_errors_total = Counter(
             "video_commerce_content_task_publisher_errors_total",
             "Content task publisher loop iterations that raised, by stage",
@@ -1561,6 +1568,11 @@ class ObservabilityManager:
 
     def record_content_feature_rehydration(self, outcome: str) -> None:
         self.content_feature_rehydrations_total.labels(outcome=str(outcome)).inc()
+
+    def record_content_multimodal_context_rebuild(self, outcome: str) -> None:
+        self.content_multimodal_context_rebuilds_total.labels(
+            outcome=str(outcome)
+        ).inc()
 
     def record_content_processing_redrives(self, outcome: str, count: int = 1) -> None:
         if int(count) > 0:

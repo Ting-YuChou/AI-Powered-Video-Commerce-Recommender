@@ -473,10 +473,9 @@ def test_visual_retrieval_refuses_a_serving_view():
         )
 
 
-def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, capsys):
-    import asyncio
-    import json
-
+def _patch_visual_backfill(
+    monkeypatch, *, content_artifact_format="json", trimodal_enabled=False
+):
     from scripts import backfill_visual_retrieval as backfill
 
     features = ContentFeatures(
@@ -531,12 +530,14 @@ def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, caps
         retrieval_visual_checkpoint_sha256="",
         clip_model="clip",
         clip_revision="rev",
+        content_artifact_format=content_artifact_format,
     )
     monkeypatch.setattr(
         backfill,
         "Config",
         lambda: SimpleNamespace(
             model_config=model_config,
+            ranking_config=SimpleNamespace(trimodal_enabled=trimodal_enabled),
             object_storage_config=None,
             database_config=None,
             redis_config=None,
@@ -567,6 +568,14 @@ def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, caps
         "upgrade_content_features_to_visual_retrieval_v3",
         lambda current, **_kwargs: current,
     )
+    return backfill, selections
+
+
+def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, capsys):
+    import asyncio
+    import json
+
+    backfill, selections = _patch_visual_backfill(monkeypatch)
 
     assert asyncio.run(backfill.run(limit=10, apply=False)) == 0
 
@@ -576,3 +585,51 @@ def test_visual_backfill_asks_only_for_features_it_can_upgrade(monkeypatch, caps
     report = json.loads(capsys.readouterr().out)
     assert report["content_ids"] == ["content-1"]
     assert report["skipped"] == {}
+
+
+@pytest.mark.parametrize("case", ["trimodal_off", "trimodal_on", "context_fails"])
+def test_visual_backfill_publishes_in_the_configured_format(
+    monkeypatch, capsys, case
+):
+    import asyncio
+    import json
+
+    backfill, _ = _patch_visual_backfill(
+        monkeypatch,
+        content_artifact_format="npz",
+        trimodal_enabled=case != "trimodal_off",
+    )
+    events = []
+
+    async def persist(features, **kwargs):
+        events.append(("persist", kwargs["artifact_format"]))
+        published = features.copy(update={"artifact_sha256": "v4-sha"})
+        hook = kwargs.get("before_online_projection")
+        if hook is not None:
+            await hook(published)
+        events.append(("redis", published.artifact_sha256))
+        return published
+
+    async def cache(_feature_store, features, *, object_storage):
+        if case == "context_fails":
+            raise ConnectionError("cache redis unavailable")
+        events.append(("cfmm", features.artifact_sha256))
+
+    monkeypatch.setattr(backfill, "persist_content_features", persist)
+    monkeypatch.setattr(backfill, "cache_content_multimodal_context", cache)
+
+    assert asyncio.run(backfill.run(limit=10, apply=True)) == 0
+
+    report = json.loads(capsys.readouterr().out)
+    # The upgraded artifact is new: trimodal ranking needs its context, and
+    # it is written before the serving view reaches Redis.
+    expected = {
+        "trimodal_off": [("persist", "npz"), ("redis", "v4-sha")],
+        "trimodal_on": [("persist", "npz"), ("cfmm", "v4-sha"), ("redis", "v4-sha")],
+        "context_fails": [("persist", "npz"), ("redis", "v4-sha")],
+    }[case]
+    assert events == expected
+    assert report["content_ids"] == ["content-1"]
+    assert report["context_failures"] == (
+        {"content-1": "cache redis unavailable"} if case == "context_fails" else {}
+    )

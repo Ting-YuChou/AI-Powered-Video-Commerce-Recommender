@@ -4,6 +4,10 @@ Redis holds content features with ``CACHE_CONTENT_FEATURES_TTL``, while Postgres
 ``content_feature_artifacts`` is authoritative. Nothing else rewrites the Redis
 key after the content worker completes, so without this a video loses its
 content features on the serving path one TTL after it was processed.
+
+For a serving view, trimodal ranking also needs the ``cfmm:`` multimodal
+context, which only the immutable artifact can rebuild; ``load_multimodal_context``
+does that with an injected loader.
 """
 
 from __future__ import annotations
@@ -12,7 +16,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from video_commerce.common.models import ContentFeatures
 
@@ -40,6 +44,9 @@ class ContentFeatureRehydrator:
         negative_ttl_seconds: float = 60.0,
         max_negative_entries: int = 10000,
         observability: Any = None,
+        multimodal_context_loader: Optional[
+            Callable[[ContentFeatures], Awaitable[Optional[Dict[str, Any]]]]
+        ] = None,
     ):
         self._feature_store = feature_store
         self._system_store = system_store
@@ -50,11 +57,19 @@ class ContentFeatureRehydrator:
         self._observability = observability
         self._inflight: Dict[str, asyncio.Task] = {}
         self._not_found_until: "OrderedDict[str, float]" = OrderedDict()
+        # Builds, stores, and returns a serving view's cfmm context. Artifact
+        # loads get their own concurrency so they never hold up Postgres reads.
+        self._multimodal_context_loader = multimodal_context_loader
+        self._multimodal_semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._multimodal_inflight: Dict[str, asyncio.Task] = {}
+        self._multimodal_failed_until: "OrderedDict[str, float]" = OrderedDict()
 
     async def load(self, content_id: str) -> Optional[ContentFeatures]:
-        if not content_id:
+        # Without a system store this only rebuilds multimodal contexts
+        # (RECOMMENDATION_CONTENT_FEATURES_REHYDRATE_ENABLED=false).
+        if not content_id or self._system_store is None:
             return None
-        if self._recently_not_found(content_id):
+        if self._recently_not_found(self._not_found_until, content_id):
             self._record("negative_cached")
             return None
         task = self._inflight.get(content_id)
@@ -68,17 +83,76 @@ class ContentFeatureRehydrator:
             )
             self._inflight[content_id] = task
             task.add_done_callback(
-                lambda done, key=content_id: self._forget_inflight(key, done)
+                lambda done, key=content_id: self._forget_inflight(
+                    self._inflight, key, done
+                )
+            )
+        return await asyncio.shield(task)
+
+    async def load_multimodal_context(
+        self, features: ContentFeatures
+    ) -> Optional[Dict[str, Any]]:
+        """Rebuild a serving view's missing ``cfmm:`` context from its artifact.
+
+        Concurrent requests for one artifact share a rebuild, which keeps
+        running past the caller's timeout like ``load``. A failed rebuild is
+        not retried for ``negative_ttl_seconds``, so an unreachable or broken
+        artifact cannot turn every request into an object storage read.
+        """
+        if (
+            self._multimodal_context_loader is None
+            or not features.heavy_fields_externalized
+            or not features.content_id
+            or not features.artifact_sha256
+        ):
+            return None
+        key = f"{features.content_id}:{features.artifact_sha256}"
+        if self._recently_not_found(self._multimodal_failed_until, key):
+            self._record_multimodal("negative_cached")
+            return None
+        task = self._multimodal_inflight.get(key)
+        if task is None:
+            if len(self._multimodal_inflight) >= self._max_inflight:
+                self._record_multimodal("shed")
+                return None
+            task = asyncio.create_task(
+                self._rebuild_multimodal_context(key, features),
+                name=f"content-multimodal-rebuild-{features.content_id}",
+            )
+            self._multimodal_inflight[key] = task
+            task.add_done_callback(
+                lambda done, key=key: self._forget_inflight(
+                    self._multimodal_inflight, key, done
+                )
             )
         return await asyncio.shield(task)
 
     async def close(self) -> None:
-        tasks = list(self._inflight.values())
+        tasks = [*self._inflight.values(), *self._multimodal_inflight.values()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._inflight.clear()
+        self._multimodal_inflight.clear()
+
+    async def _rebuild_multimodal_context(
+        self, key: str, features: ContentFeatures
+    ) -> Optional[Dict[str, Any]]:
+        async with self._multimodal_semaphore:
+            try:
+                context = await self._multimodal_context_loader(features)
+            except Exception as exc:
+                self._remember_not_found(self._multimodal_failed_until, key)
+                self._record_multimodal("error")
+                logger.warning(
+                    "content_multimodal_context_rebuild_failed: content_id=%s error=%s",
+                    features.content_id,
+                    exc,
+                )
+                return None
+            self._record_multimodal("rebuilt" if context is not None else "empty")
+            return context
 
     async def _rehydrate(self, content_id: str) -> Optional[ContentFeatures]:
         async with self._semaphore:
@@ -95,7 +169,7 @@ class ContentFeatureRehydrator:
                 )
                 return None
             if payload is None:
-                self._remember_not_found(content_id)
+                self._remember_not_found(self._not_found_until, content_id)
                 self._record("not_found")
                 return None
             try:
@@ -103,7 +177,7 @@ class ContentFeatureRehydrator:
             except Exception as exc:
                 # A row that cannot be parsed will not parse on the next miss
                 # either; remember it instead of re-reading it per request.
-                self._remember_not_found(content_id)
+                self._remember_not_found(self._not_found_until, content_id)
                 self._record("invalid")
                 logger.error(
                     "content_feature_rehydrate_invalid_artifact: content_id=%s error=%s",
@@ -115,30 +189,39 @@ class ContentFeatureRehydrator:
             self._record("rehydrated")
             return features
 
-    def _recently_not_found(self, content_id: str) -> bool:
-        expires_at = self._not_found_until.get(content_id)
+    @staticmethod
+    def _recently_not_found(until: "OrderedDict[str, float]", key: str) -> bool:
+        expires_at = until.get(key)
         if expires_at is None:
             return False
         if expires_at > time.monotonic():
             return True
-        self._not_found_until.pop(content_id, None)
+        until.pop(key, None)
         return False
 
-    def _remember_not_found(self, content_id: str) -> None:
+    def _remember_not_found(self, until: "OrderedDict[str, float]", key: str) -> None:
         if self._negative_ttl_seconds <= 0 or self._max_negative_entries <= 0:
             return
-        self._not_found_until[content_id] = (
-            time.monotonic() + self._negative_ttl_seconds
-        )
-        self._not_found_until.move_to_end(content_id)
-        while len(self._not_found_until) > self._max_negative_entries:
-            self._not_found_until.popitem(last=False)
+        until[key] = time.monotonic() + self._negative_ttl_seconds
+        until.move_to_end(key)
+        while len(until) > self._max_negative_entries:
+            until.popitem(last=False)
 
-    def _forget_inflight(self, content_id: str, task: asyncio.Task) -> None:
-        if self._inflight.get(content_id) is task:
-            self._inflight.pop(content_id, None)
+    @staticmethod
+    def _forget_inflight(
+        inflight: Dict[str, asyncio.Task], key: str, task: asyncio.Task
+    ) -> None:
+        if inflight.get(key) is task:
+            inflight.pop(key, None)
 
     def _record(self, outcome: str) -> None:
         recorder = getattr(self._observability, "record_content_feature_rehydration", None)
+        if recorder is not None:
+            recorder(outcome)
+
+    def _record_multimodal(self, outcome: str) -> None:
+        recorder = getattr(
+            self._observability, "record_content_multimodal_context_rebuild", None
+        )
         if recorder is not None:
             recorder(outcome)

@@ -61,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from video_commerce.common.config import DatabaseConfig
+from video_commerce.common.models import content_serving_view_fields
 from video_commerce.common.content_priority import (
     CONTENT_PRIORITIES,
     content_priority_rank,
@@ -4134,9 +4135,13 @@ class SystemStore:
         artifact_uri: Optional[str],
         artifact_sha256: Optional[str],
     ) -> bool:
-        """Atomically activate durable features and complete the owned run."""
+        """Atomically activate durable features and complete the owned run.
+
+        Features with a v4 artifact are stored as a serving view.
+        """
         if not self.enabled:
             return False
+        features = content_serving_view_fields(features)
         async with self.session_factory.begin() as session:
             now = await _database_now(session)
             result = await session.execute(
@@ -4197,8 +4202,10 @@ class SystemStore:
         *,
         schema_version: str,
     ) -> None:
+        """Store durable features; features with a v4 artifact as a serving view."""
         if not self.enabled:
             return
+        features = content_serving_view_fields(features)
         stmt = pg_insert(ContentFeatureArtifact).values(
             content_id=content_id,
             schema_version=schema_version,

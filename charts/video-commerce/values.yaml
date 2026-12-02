@@ -317,6 +317,10 @@ appConfig:
   # paddle requires the contentWorker image; tesseract works with the backend image.
   ocrBackend: paddle
   contentPipelineVersion: temporal-multimodal-v3
+  # json or npz. npz writes v4 archives and keeps serving views in Postgres
+  # and Redis; it needs external.objectStorage.backend=s3 and is one-way
+  # (see event-and-artifact-reliability.md).
+  contentArtifactFormat: json
   contentOutboxBatchSize: 50
   contentOutboxLeaseSeconds: 30
   contentOutboxPollSeconds: 0.25
