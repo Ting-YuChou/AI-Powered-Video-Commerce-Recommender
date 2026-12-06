@@ -8,6 +8,7 @@ and intelligent caching strategies for optimal performance.
 """
 
 import redis.asyncio as redis
+from redis.exceptions import WatchError
 import json
 import time
 import asyncio
@@ -808,6 +809,81 @@ class FeatureStore:
 
         except Exception as e:
             logger.error(f"Error storing content features for {content_id}: {e}")
+
+    async def replace_cached_content_features(
+        self,
+        content_id: str,
+        features: ContentFeatures,
+        *,
+        expected_artifact_sha256: str,
+    ) -> str:
+        """Cache these features in place of the ones with the artifact
+        ``expected_artifact_sha256``, keeping the entry's expiry.
+
+        Features with a v4 artifact are cached as a serving view. Returns:
+        - ``replaced``: the old features were replaced;
+        - ``current``: Redis already holds these features, e.g. re-projected
+          from Postgres meanwhile;
+        - ``missing``: nothing is cached, or the entry expired meanwhile, so
+          the next request reads Postgres;
+        - ``other``: other features are cached or were written meanwhile,
+          and are left alone.
+
+        Raises Redis errors, and RuntimeError when the transaction failed
+        (e.g. its connection dropped) with the old features still cached.
+        Unlike ``store_content_features`` it leaves the content status as it
+        is. Needs Redis 6.0 or later (SET KEEPTTL).
+        """
+        if not expected_artifact_sha256:
+            raise ValueError("expected_artifact_sha256 is required")
+        features = content_serving_view(features)
+        key = f"{self.prefixes['content_features']}{content_id}"
+        data = pack_cache_payload("content_features", features.dict())
+        client = self._client_for_key_type("content_features")
+
+        def state_of(raw: Optional[bytes]) -> str:
+            if raw is None:
+                return "missing"
+            try:
+                cached = unpack_cache_payload(raw, "content_features")
+            except CacheDecodeError:
+                return "other"
+            sha256 = cached.get("artifact_sha256") if isinstance(cached, dict) else None
+            if sha256 == expected_artifact_sha256:
+                return "old"
+            if sha256 and sha256 == features.artifact_sha256:
+                return "current"
+            return "other"
+
+        aborted = False
+        async with client.pipeline(transaction=True) as pipe:
+            # WATCH makes the SET below fail if anything writes the key after
+            # the check, such as a worker storing reprocessed features.
+            await pipe.watch(key)
+            state = state_of(await pipe.get(key))
+            if state != "old":
+                return state
+            pipe.multi()
+            # XX: before Redis 6.0.9 an expiring key does not abort EXEC, and
+            # KEEPTTL would recreate it without a TTL.
+            pipe.set(key, data, xx=True, keepttl=True)
+            try:
+                (written,) = await pipe.execute()
+            except WatchError:
+                # Another write, or a dropped connection: redis-py raises
+                # WatchError for both while a key is watched.
+                aborted = True
+        if aborted:
+            state = state_of(await client.get(key))
+            if state == "old":
+                raise RuntimeError(
+                    f"replacing {key} failed; Redis still holds the old features"
+                )
+            return state
+        if not written:
+            return "missing"
+        self.mark_content_features_known(content_id, features)
+        return "replaced"
 
     async def scan_content_feature_ids(self) -> AsyncIterator[str]:
         """Content ids that have features in Redis (``cf:*``), by SCAN.
