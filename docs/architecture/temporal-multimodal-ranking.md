@@ -60,6 +60,9 @@
   Readers accept all three. Writers publish JSON unless
   `MODEL_CONTENT_ARTIFACT_FORMAT=npz`, which also stores the features as a
   serving view and serves trimodal ranking from the `cfmm:` cache.
+  `scripts/slim_content_feature_rows.py` does the same for rows written
+  before `npz`, after checking each against its artifact (see
+  [Slimming rows written before npz](../operations/event-and-artifact-reliability.md#slimming-rows-written-before-npz)).
 - Ranking feature schema: `ranking_v4_01_temporal_trimodal`.
 - Ranking runtime supports payload versions 1 through 4. V4 carries bounded
   fp16 tensors plus timestamps and masks in `multimodal_context`; it never

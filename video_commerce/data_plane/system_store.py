@@ -4238,6 +4238,71 @@ class SystemStore:
         self._update_pool_metrics()
         return dict(row.features) if row is not None else None
 
+    async def replace_content_feature_artifact(
+        self,
+        content_id: str,
+        features: Dict[str, Any],
+        *,
+        schema_version: str,
+        expected_artifact_sha256: str,
+    ) -> bool:
+        """Store features in place of a row that still references the artifact
+        ``expected_artifact_sha256``. False when the row is gone or now
+        references another artifact, e.g. because the content was reprocessed.
+
+        Like ``upsert_content_feature_artifact``, features with a v4 artifact
+        are stored as a serving view.
+        """
+        if not expected_artifact_sha256:
+            raise ValueError("expected_artifact_sha256 is required")
+        if not self.enabled:
+            return False
+        features = content_serving_view_fields(features)
+        statement = (
+            update(ContentFeatureArtifact)
+            .where(
+                ContentFeatureArtifact.content_id == content_id,
+                ContentFeatureArtifact.features["artifact_sha256"].as_string()
+                == expected_artifact_sha256,
+            )
+            .values(
+                schema_version=schema_version,
+                features=features,
+                updated_at=_utc_now(),
+            )
+        )
+        async with self.session_factory.begin() as session:
+            result = await session.execute(statement)
+        self._update_pool_metrics()
+        return bool(result.rowcount)
+
+    async def list_whole_content_feature_ids(
+        self, *, after: Optional[str] = None, limit: int = 100
+    ) -> List[str]:
+        """Ids of content whose durable features are stored whole, in id order.
+
+        Every row that is not a serving view, starting after ``after``. Paging
+        by id moves past rows a caller cannot slim, so they never fill a page
+        again.
+        """
+        if not self.enabled:
+            return []
+        externalized = ContentFeatureArtifact.features[
+            "heavy_fields_externalized"
+        ].as_boolean()
+        statement = (
+            select(ContentFeatureArtifact.content_id)
+            .where(or_(externalized.is_(None), externalized.is_(False)))
+            .order_by(ContentFeatureArtifact.content_id)
+            .limit(max(1, int(limit)))
+        )
+        if after is not None:
+            statement = statement.where(ContentFeatureArtifact.content_id > after)
+        async with self.session_factory() as session:
+            content_ids = (await session.execute(statement)).scalars().all()
+        self._update_pool_metrics()
+        return list(content_ids)
+
     async def list_content_jobs_missing_feature_artifact(
         self,
         *,

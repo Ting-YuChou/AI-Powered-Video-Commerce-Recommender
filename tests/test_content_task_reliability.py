@@ -1764,3 +1764,101 @@ def test_postgres_keeps_a_serving_view_of_features_with_a_v4_artifact():
             await store.close()
 
     asyncio.run(exercise())
+
+
+def test_postgres_lists_whole_rows_and_replaces_only_the_checked_artifact():
+    store = _postgres_store()
+
+    def full(content_id, sha, schema="content_feature_artifact_v3", **extra):
+        return {
+            "content_id": content_id,
+            "visual_embedding": [0.5],
+            "frame_embeddings": [[0.1, 0.2]],
+            "frame_timestamps_seconds": [0.0],
+            "ocr_tracks": [{"text": "SALE", "text_embedding": [0.3]}],
+            "artifact_uri": f"s3://bucket/{content_id}/{sha}",
+            "artifact_sha256": sha,
+            "artifact_schema_version": schema,
+            "artifact_created_at": 1.0,
+            **extra,
+        }
+
+    async def exercise() -> None:
+        prefix = f"slim-{uuid.uuid4().hex[:12]}-"
+        ids = {name: prefix + name for name in ("a", "b", "c", "d", "e")}
+        await store.initialize()
+        try:
+            await store.upsert_content_feature_artifact(
+                ids["a"],
+                full(ids["a"], "1" * 64),
+                schema_version="temporal_multimodal_v3",
+            )
+            # Stored as a view: listed no more.
+            await store.upsert_content_feature_artifact(
+                ids["b"],
+                full(ids["b"], "2" * 64, "content_feature_artifact_v4"),
+                schema_version="temporal_multimodal_v3",
+            )
+            # Whole, saying so explicitly.
+            await store.upsert_content_feature_artifact(
+                ids["c"],
+                full(ids["c"], "3" * 64, heavy_fields_externalized=False),
+                schema_version="temporal_multimodal_v3",
+            )
+            # Whole without an artifact: listed, for the caller to report.
+            await store.upsert_content_feature_artifact(
+                ids["d"],
+                {"content_id": ids["d"], "visual_embedding": [0.5]},
+                schema_version="temporal_multimodal_v2",
+            )
+            await store.upsert_content_feature_artifact(
+                ids["e"],
+                full(ids["e"], "5" * 64),
+                schema_version="temporal_multimodal_v3",
+            )
+
+            listed = await store.list_whole_content_feature_ids(after=prefix, limit=4)
+            assert listed == [ids["a"], ids["c"], ids["d"], ids["e"]]
+            page = await store.list_whole_content_feature_ids(after=prefix, limit=2)
+            assert page == [ids["a"], ids["c"]]
+            rest = await store.list_whole_content_feature_ids(after=page[-1], limit=2)
+            assert rest == [ids["d"], ids["e"]]
+
+            slimmed = full(ids["a"], "f" * 64, "content_feature_artifact_v4")
+            # The row references another artifact now: left as it is.
+            assert not await store.replace_content_feature_artifact(
+                ids["a"],
+                slimmed,
+                schema_version="temporal_multimodal_v3",
+                expected_artifact_sha256="0" * 64,
+            )
+            assert await store.get_content_feature_artifact(ids["a"]) == full(
+                ids["a"], "1" * 64
+            )
+            assert not await store.replace_content_feature_artifact(
+                prefix + "missing",
+                slimmed,
+                schema_version="temporal_multimodal_v3",
+                expected_artifact_sha256="1" * 64,
+            )
+            assert await store.replace_content_feature_artifact(
+                ids["a"],
+                slimmed,
+                schema_version="temporal_multimodal_v3",
+                expected_artifact_sha256="1" * 64,
+            )
+            row = await store.get_content_feature_artifact(ids["a"])
+            assert row["heavy_fields_externalized"] is True
+            assert row["artifact_sha256"] == "f" * 64
+            assert row["frame_embeddings"] == []
+            assert row["ocr_tracks"] == [{"text": "SALE"}]
+            assert row["visual_embedding"] == [0.5]
+            remaining = await store.list_whole_content_feature_ids(
+                after=prefix, limit=4
+            )
+            assert remaining[:3] == [ids["c"], ids["d"], ids["e"]]
+        finally:
+            await _cleanup_content(store, [*ids.values(), prefix + "missing"])
+            await store.close()
+
+    asyncio.run(exercise())

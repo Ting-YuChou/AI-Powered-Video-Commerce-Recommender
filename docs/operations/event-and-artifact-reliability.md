@@ -149,7 +149,7 @@ a serving view from Redis or Postgres for full features.
    copy of the embeddings, and a local file stays inside the container that
    wrote it. New and reprocessed content gets a v4 artifact and is stored as
    a serving view. Existing rows stay whole until they are reprocessed or
-   slimmed.
+   slimmed (see [Slimming rows written before npz](#slimming-rows-written-before-npz)).
 3. When trimodal ranking is on, or before turning it on later, the
    recommendation service needs read access to `<prefix>/content-features/`
    in object storage. To fill `cfmm:` ahead of requests, run
@@ -190,6 +190,88 @@ Memory bounds for decoded features:
   loaded. Each refresh replaces them, keeping content stored or read while
   the refresh ran. Content workers no longer collect an id for every video
   they process.
+
+#### Slimming rows written before npz
+
+`scripts/slim_content_feature_rows.py` stores the rows written before `npz`
+as serving views. Run it after `npz` has been on for a while, once every
+service that reads content features runs a version with v4 support.
+
+For each row stored whole, in content id order, it:
+1. Loads the row's artifact and checks that it holds exactly the row's
+   features, apart from the `artifact_*` fields that name the artifact. A row
+   without an artifact, or whose artifact differs or cannot be read, stays
+   whole and is reported. Reprocessing the video is the only way to slim a
+   row without an artifact.
+2. Publishes the features as a v4 archive, reads it back, and checks it the
+   same way. The archive reference keeps the row's artifact creation time, so
+   PIT treats the features as available from the same time. The encoder
+   refuses values that float32 would change ("v4 archive refused"). Such a
+   row stays whole until it is reprocessed.
+3. With trimodal ranking on, writes the archive's `cfmm:` context before the
+   view is stored anywhere. If that write fails, the row stays whole, is
+   listed in `context_failures`, and a rerun retries it.
+4. Replaces the row with the serving view, but only if the row still
+   references the artifact checked in step 1. Content reprocessed meanwhile
+   keeps its new row and is reported as changed. The archive published for
+   it in step 2, and its context, are left unreferenced; the context expires.
+5. Replaces the Redis `cf:` entry with the view, but only if Redis still
+   holds the old features, and keeps the entry's expiry. This uses WATCH and
+   `SET XX KEEPTTL`, so Redis must be 6.0 or later. Any other entry is left
+   to expire, after which it is read from Postgres again.
+
+The JSON artifacts stay. Logged impressions and PIT datasets pin them by
+checksum, so do not delete them.
+
+Usage:
+- `python scripts/slim_content_feature_rows.py` is a dry run. It reads
+  Postgres and object storage, checks steps 1 and 2 in memory, and writes
+  nothing. It needs `DATABASE_ENABLE=true` and `DATABASE_URL`, and, for
+  artifacts in S3, `OBJECT_STORAGE_BACKEND=s3` with its credentials.
+- `--apply` writes. It also needs `MODEL_CONTENT_ARTIFACT_FORMAT=npz`, which
+  requires `OBJECT_STORAGE_BACKEND=s3`.
+- `--limit N` stops after examining N rows. To continue, pass the report's
+  `next_after` to `--after`. A run without `--after` skips the rows already
+  slimmed and checks the rest again.
+
+The report is JSON on stdout:
+- `examined` and `slimmed`: row counts. A dry run counts the rows it would
+  slim.
+- `skipped`: rows changed meanwhile, or without an artifact. `failed`: rows
+  that need a look. Each comes with its reason.
+- `redis`: how many entries were `replaced`, already held the view
+  (`current`), were `missing`, or held `other` features.
+- `cache_failures`: slimmed rows whose view could not be put in Redis. Not
+  fatal: the old entry expires and is read from Postgres again.
+- `context_failures`: rows left whole because their context could not be
+  written.
+- `error`: why the run stopped early, if it did. `next_after` then says
+  where to continue.
+
+Exit codes:
+- 0: done, perhaps with skipped rows or `cache_failures`.
+- 1: a row failed, a context could not be written, or the run stopped on an
+  `error`. Rows that can never be slimmed, such as those refused by the
+  encoder, keep every full run at 1 until they are reprocessed.
+- 2: refused before anything was written: `--apply` without `npz`, Postgres
+  not enabled, or rows with S3 artifacts while `OBJECT_STORAGE_BACKEND` is
+  not `s3`.
+
+Rows are processed one at a time. Each costs a Postgres read and an artifact
+read. With `--apply` it also costs an archive write and read, a Postgres
+write, and the Redis writes.
+
+Afterwards, run `VACUUM (ANALYZE) content_feature_artifacts` so Postgres can
+reuse the freed space. To shrink the table on disk, use `pg_repack` (online)
+or `VACUUM FULL`, which locks the table against reads and writes while it
+runs. To see the effect, compare before and after:
+- `SELECT pg_size_pretty(pg_total_relation_size('content_feature_artifacts'))`;
+- `used_memory` in `INFO memory` of the main Redis, which holds `cf:`. The
+  savings arrive as entries are replaced or expire.
+
+There is no undo: the full features live in the archives. Setting the format
+back to `json` stores reprocessed content whole again but leaves slimmed rows
+as they are.
 
 ### Content pipeline failure handling (migration 013)
 
